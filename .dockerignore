@@ -1,29 +1,35 @@
-# Keep the image to the source only: everything generated is re-created on
-# first start (inside the container or on the /data volume).
+# Keep the image to the source only: everything generated is re-created on first start (inside the container or on the
+# /data volume).
+#
+# This file sits at the checkout root, not in the tree: the engine sources are the strata/ submodule and this fork's own
+# files are in m-schenker/, so the tree's exclusions carry its prefix.
 .git
+strata/.git
 
 # local Python environment (rebuilt in the image)
 .venv/
+strata/.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 
 # setup.py outputs and downloads (engine, packs, models, logs)
-/engine/
-/build/
-/build*/
-/dist/
-/packs/
-/mtp/
-/models/
-/Strata-data/
-# the folders docker/entrypoint.sh creates in a mounted data/ (a link to llama.cpp, the models, the keys): never part of a build (#3644)
-/data/install/
-/data/state/
-/data/home/
-/data/Strata-data/
-third_party/llama.cpp/
-third_party/*.zip
+strata/engine/
+strata/build/
+strata/build*/
+strata/dist/
+strata/packs/
+strata/mtp/
+strata/models/
+strata/Strata-data/
+# the folders docker/entrypoint.sh creates in a mounted data/ (a link to llama.cpp, the models, the keys): never part of a
+# build (#3644)
+strata/data/install/
+strata/data/state/
+strata/data/home/
+strata/data/Strata-data/
+strata/third_party/llama.cpp/
+strata/third_party/*.zip
 *.done
 *.log
 strata-*.json

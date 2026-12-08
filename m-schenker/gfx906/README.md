@@ -1,6 +1,6 @@
 # Strata on AMD gfx906 — build and run
 
-A container image of [Strata](../../README.md) — **0.2.15**, engine 0.1.61 — for the wave64 AMD cards — **Instinct MI50 /
+A container image of [Strata](../../strata/README.md) — **0.2.15**, engine 0.1.61 — for the wave64 AMD cards — **Instinct MI50 /
 MI60, Radeon Pro VII, Radeon VII** (gfx906) — with both engines, the OpenAI/Anthropic-compatible server and the model
 tools in it:
 
@@ -41,9 +41,12 @@ what the build is verified to do, what to do when a step fails — is in **[REFE
 | `gfx906-performance-notes.md` | what other gfx906 projects do for these cards, and which switches this container turns on |
 | `REFERENCE.md` | the detail behind every step below |
 
-Nothing in the Strata source tree is edited. The image is built from a clean copy of the repository: the changes live in
-`patches/` (a change to an existing file) and `added-source-files/` (a new file), applied by `apply-source-patches.sh`. A
-rebuild therefore always produces the current sources plus this folder's patches.
+The Strata sources are not in this folder: they are the repository's **`strata/` git submodule**, pinned to an upstream
+release tag (`v0.2.15`, engine 0.1.61). The tree is a plain upstream checkout — not one file in it is edited — and the
+image is built from it as it is. This folder's own changes live in `patches/` (a change to an existing file) and
+`added-source-files/` (a new file), which `apply-source-patches.sh` puts into a copy of the tree before CMake runs. A
+rebuild therefore always produces the pinned sources plus this folder's patches, and a port to a newer Strata is a
+submodule bump plus a refreshed patch set — see [patches/README.md](patches/README.md), "When upstream moves again".
 
 ## Which model goes with which engine
 
@@ -66,7 +69,14 @@ rebuild therefore always produces the current sources plus this folder's patches
 
 ## Quick start
 
-All commands are run from the repository root, the folder that contains `m-schenker/`.
+All commands are run from the repository root, the folder that contains `m-schenker/` and the `strata/` submodule. In a
+fresh clone, fill the submodule in first (one command, once):
+
+```sh
+git submodule update --init strata
+```
+
+`build-image.sh`, `apply-source-patches.sh` and `verify-container-files.sh` say so and stop if it is empty.
 
 ```sh
 cd Strata-gfx906
@@ -305,6 +315,6 @@ Terminal. "[What this build is verified to do](REFERENCE.md#what-this-build-is-v
   the vendored DeepSeek engine that carry gfx906 changes, and what each change does.
 - [patches/README.md](patches/README.md) — what each patch changes and why, which backend it belongs to, and how to add
   one.
-- [docs/AMD_HIP.md](../../docs/AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source) — the
+- [strata/docs/AMD_HIP.md](../../strata/docs/AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source) — the
   repository's gfx906 build recipe and switches.
-- `bench/results/` — the measurements quoted above, with provenance.
+- `strata/bench/results/` — the measurements quoted above, with provenance.

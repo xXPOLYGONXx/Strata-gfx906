@@ -1,8 +1,9 @@
 # Patches for the gfx906 container
 
-The image in `m-schenker/gfx906` is built from a clean copy of this repository. Nothing is edited by hand, so an image
-can always be rebuilt against whatever the sources say today. Any change this container needs — or any local experiment
-someone wants to try — lives here as a patch file, and a new file lives in `added-source-files/`.
+The image in `m-schenker/gfx906` is built from a clean copy of the Strata tree, the repository's `strata/` submodule.
+Nothing in that tree is edited by hand, so an image can always be rebuilt against whatever release the submodule pins.
+Any change this container needs — or any local experiment someone wants to try — lives here as a patch file, and a new
+file lives in `added-source-files/`.
 
 `apply-source-patches.sh` runs before CMake, in the Dockerfile's build stage:
 
@@ -23,8 +24,9 @@ patches/optional/**              ignored
 | `0001-both-gfx906-compat-missing-mappings.patch` | both | 15 CUDA-to-HIP mappings the gfx906 compat layer is missing (`cudaDeviceGetStreamPriorityRange` and `cudaStreamCreateWithPriority` of the DFlash2 drafter, the 4-bit expert fill's error codes, an occupancy query, function and pointer attributes, a graph flag). **Required**: without it `ninja strata` stops on `src/core/dflash2.cpp`. |
 | `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on, as upstream's own dsv41 block did. |
 
-The gfx906 backend itself is part of the tree: `CMakeLists.txt` builds the CUDA targets through
-`include/strata/platform/hip_compat/` when `-DSTRATA_HIP_GFX906=ON`, and `docs/AMD_HIP.md` documents the gfx906 switches.
+The gfx906 backend itself is part of the upstream tree (`strata/CMakeLists.txt` builds the CUDA targets through
+`strata/include/strata/platform/hip_compat/` when `-DSTRATA_HIP_GFX906=ON`, and `strata/docs/AMD_HIP.md` documents the
+gfx906 switches), so it needs no patch.
 
 ## The DeepSeek engine is vendored, not patched
 
@@ -102,6 +104,30 @@ than here, unless the container cannot work without it.
 
 ## When upstream moves again
 
-The vendored engine is frozen at v0.2.13 and does not follow upstream. A patch whose context no longer matches is the
-normal case after a pull: refresh it (`git apply` the rejects, fix, `git diff` again) and run
-`verify-container-files.sh`, whose "the patch set" section applies every patch to a clean copy of the tree.
+The tree is the `strata/` submodule, so a new Strata is a new commit for it and nothing else in this repository changes:
+
+```sh
+cd strata
+git fetch --tags
+git checkout v0.2.16            # the release you want; it prints a detached-HEAD note, which is expected
+cd ..
+m-schenker/gfx906/verify-container-files.sh      # do the patches still apply to it?
+git add strata
+git commit -m "[gfx906] strata v0.2.16"
+```
+
+A patch that no longer matches is the normal case on that move. `verify-container-files.sh` names it, its "the patch
+set" section being the one that applies every patch to a clean copy of the tree; refresh it with
+
+```sh
+cd strata && git apply ../m-schenker/gfx906/patches/0001-....patch   # fix the rejects by hand, then
+git diff > ../m-schenker/gfx906/patches/0001-....patch
+```
+
+and run the script again. If a file a patch changes has moved or gone upstream, the fix belongs in the patch (a new
+path) or, for a source file that upstream dropped, in `added-source-files/`. The vendored DeepSeek engine is frozen at
+v0.2.13 and does not follow upstream at all: it is a copy, not a patch, so a move leaves it as it is until someone
+ports it again.
+
+The pin is the release the image was built and exercised against, so bump it in a commit of its own, with the image
+build that followed it.

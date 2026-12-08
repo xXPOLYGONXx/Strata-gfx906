@@ -3,9 +3,12 @@
 #
 #   sh m-schenker/gfx906/apply-source-patches.sh [SOURCE_TREE]
 #
-# The image is built from a clean checkout of this repository: nothing in the tree is edited by hand, so a container can
-# always be rebuilt against the current sources.  A change this container needs (or a local fix someone wants to try)
-# lives as a patch file instead of an edit.
+# SOURCE_TREE defaults to strata/, the upstream Strata tree as a git submodule beside m-schenker/ (init it with
+# `git submodule update --init`).  Pass a path to patch another tree: a tarball, a newer release, a staging copy.
+#
+# The image is built from a clean tree: nothing in it is edited by hand, so a container can always be rebuilt against the
+# current sources.  A change this container needs (or a local fix someone wants to try) lives as a patch file instead
+# of an edit.
 #
 #   m-schenker/gfx906/added-source-files/<path>     copied to <tree>/<path>     (new files; the dsv41 gfx906 header)
 #   m-schenker/gfx906/patches/*.patch  applied, in name order
@@ -21,12 +24,21 @@
 # name, which is the point - a half-applied change must not reach the container silently.
 set -eu
 
-ROOT=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 DIR=${PATCH_DIR:-$HERE/patches}
 FILES=${FILES_DIR:-$HERE/added-source-files}
 
 say() { printf '%s\n' "$*" >&2; }
+
+# the tree to patch: strata/, the upstream submodule beside m-schenker/, unless one was passed
+ROOT=${1:-$HERE/../../strata}
+[ -d "$ROOT" ] || {
+    say "[X] no Strata source tree at $ROOT"
+    say "    the tree is the upstream submodule: git submodule update --init strata"
+    say "    or name one: sh m-schenker/gfx906/apply-source-patches.sh <tree>"
+    exit 1
+}
+ROOT=$(CDPATH= cd -- "$ROOT" && pwd)
 
 # ---------------------------------------------------------------- 1. the new files
 if [ "${SKIP_FILES:-0}" = "1" ]; then

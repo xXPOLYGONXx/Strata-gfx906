@@ -60,7 +60,7 @@ services:
         ROCM_TARBALL: ${ROCM_TARBALL:-}
         ROCM_TARBALL_URL: ${ROCM_TARBALL_URL:-}
         ROCM_TARBALL_SHA256: ${ROCM_TARBALL_SHA256:-}
-        # the llama.cpp commit pinned in third_party/ggml/VERSION.txt (ggml for the CPU lane, gguf-py for the packers)
+        # the llama.cpp commit pinned in strata/third_party/ggml/VERSION.txt (ggml for the CPU lane, gguf-py for the packers)
         LLAMA_CPP_REF: ${LLAMA_CPP_REF:-3cf03257f219afbe7334045ff7c6a06ac68c627d}
         LLAMA_CPP_REPO: ${LLAMA_CPP_REPO:-https://github.com/ggml-org/llama.cpp.git}
         # one binary for older CPUs (AVX2 floor), as the community MI50 build
@@ -160,7 +160,7 @@ services:
       DSPARK_GGUF: ${DSPARK_GGUF:-}
       MMPROJ: ${MMPROJ:-}
 
-      # ---- the engines (docs/AMD_HIP.md, gfx906) -------------------------------------------------------------
+      # ---- the engines (strata/docs/AMD_HIP.md, gfx906) -------------------------------------------------------------
       # context: 32768 for a Qwen model, 8192 for DeepSeek (which is what its engine was checked at)
       CONTEXT: ${CONTEXT:-}
       KV: ${KV:-int8}                          # (Qwen)
@@ -206,7 +206,7 @@ services:
       STRATA_GFX906_ATTN_REDUCE12: ${STRATA_GFX906_ATTN_REDUCE12:-1}
       # (Qwen) an all-experts-in-VRAM setup can use this, with --pcie-frac 0 in EXTRA_ARGS
       STRATA_ARENA_MMAP: ${STRATA_ARENA_MMAP:-0}
-      # A/B switches back to the CUDA layout, for a comparison: see docs/AMD_HIP.md's gfx906 table
+      # A/B switches back to the CUDA layout, for a comparison: see strata/docs/AMD_HIP.md's gfx906 table
       STRATA_EXP_MODE: ${STRATA_EXP_MODE:-}
       STRATA_MMVQ_WAVE: ${STRATA_MMVQ_WAVE:-}
       STRATA_ROUTE_PER_TOKEN: ${STRATA_ROUTE_PER_TOKEN:-}

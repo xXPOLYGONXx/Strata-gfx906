@@ -138,7 +138,7 @@ check_devices() {
         cat "$TMP_DIR/devices.txt" >&2
         if grep -q 'cannot run:' "$TMP_DIR/devices.txt"; then
             say "[!] a card above is one this engine has no code for (the 'cannot run:' line says why). This image runs"
-            say "    gfx906 (MI50 / MI60 / Radeon VII); docs/AMD_HIP.md has the build recipe for another card."
+            say "    gfx906 (MI50 / MI60 / Radeon VII); strata/docs/AMD_HIP.md has the build recipe for another card."
         elif ! grep -q '^device ' "$TMP_DIR/devices.txt"; then
             say "[!] the runtime listed no card at all. The host needs the amdgpu kernel driver, and the container"
             say "    /dev/kfd plus a render node (see 'The render group' in REFERENCE.md)."
@@ -151,7 +151,7 @@ check_devices() {
     else
         say "[!] strata-device could not list the cards:"
         cat "$TMP_DIR/devices.txt" >&2 || true
-        say "[!] the host needs the amdgpu kernel driver; see docs/AMD_HIP.md"
+        say "[!] the host needs the amdgpu kernel driver; see strata/docs/AMD_HIP.md"
     fi
 }
 

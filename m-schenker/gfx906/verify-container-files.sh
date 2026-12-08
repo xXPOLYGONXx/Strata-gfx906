@@ -3,7 +3,7 @@
 #
 #   m-schenker/gfx906/verify-container-files.sh
 #
-# It compares the pinned llama.cpp commit across this folder and third_party/ggml/VERSION.txt, runs the repository's
+# It compares the pinned llama.cpp commit across this folder and strata/third_party/ggml/VERSION.txt, runs the repository's
 # two gfx906 source checks, asserts the configure line carries STRATA_HIP_GFX906 and STRATA_BUILD_DSV41 (and neither
 # STRATA_ENABLE_HIP nor STRATA_PREFILL_MMQ), checks that every cuda*/cublas* name the DeepSeek sources use is mapped for
 # a gfx906 build, checks the patch set (both backends present, every patch tagged, the patches apply, a tree that
@@ -15,7 +15,15 @@ set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$HERE/../.." && pwd)
+# the upstream Strata tree: the submodule at <repo>/strata, unless STRATA_TREE names another one
+SRC=${STRATA_TREE:-$REPO/strata}
 PY=${PYTHON:-python3}
+
+if [ ! -f "$SRC/CMakeLists.txt" ]; then
+    printf '[X] no Strata source tree at %s\n' "$SRC" >&2
+    printf '    the tree is the upstream submodule: git submodule update --init strata\n' >&2
+    exit 1
+fi
 FAILS=0
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/strata-gfx906-selfcheck.XXXXXX")
 cleanup() { rm -rf "$TMP"; }
@@ -27,24 +35,24 @@ skip()    { printf '  skip  %s\n' "$*"; }
 section() { printf '\n== %s\n' "$*"; }
 
 section "the pinned llama.cpp"
-want=$(awk '{print $1; exit}' "$REPO/third_party/ggml/VERSION.txt")
+want=$(awk '{print $1; exit}' "$SRC/third_party/ggml/VERSION.txt")
 got=$(sed -n 's/^ARG LLAMA_CPP_REF=//p' "$HERE/Dockerfile" | head -1)
-[ "$want" = "$got" ] && ok "Dockerfile LLAMA_CPP_REF=$got matches third_party/ggml/VERSION.txt" \
-    || bad "Dockerfile pins $got, third_party/ggml/VERSION.txt says $want"
+[ "$want" = "$got" ] && ok "Dockerfile LLAMA_CPP_REF=$got matches strata/third_party/ggml/VERSION.txt" \
+    || bad "Dockerfile pins $got, strata/third_party/ggml/VERSION.txt says $want"
 got=$(sed -n 's/^ *LLAMA_CPP_REF: \${LLAMA_CPP_REF:-\(.*\)}$/\1/p' "$HERE/docker-compose.yml" | head -1)
 [ "$want" = "$got" ] && ok "docker-compose.yml default matches too" \
-    || bad "docker-compose.yml defaults to $got, third_party/ggml/VERSION.txt says $want"
+    || bad "docker-compose.yml defaults to $got, strata/third_party/ggml/VERSION.txt says $want"
 
 section "the repository's own gfx906 checks"
-if [ -f "$REPO/tools/test_gfx906_build_files.py" ]; then
-    "$PY" "$REPO/tools/test_gfx906_build_files.py" >"$TMP/t1.log" 2>&1 \
+if [ -f "$SRC/tools/test_gfx906_build_files.py" ]; then
+    "$PY" "$SRC/tools/test_gfx906_build_files.py" >"$TMP/t1.log" 2>&1 \
         && ok "tools/test_gfx906_build_files.py" || { bad "tools/test_gfx906_build_files.py"; tail -5 "$TMP/t1.log"; }
 else
     bad "tools/test_gfx906_build_files.py is missing"
 fi
-if [ -f "$REPO/bench/test_gfx906_qsa_query_swizzle_guard.py" ]; then
+if [ -f "$SRC/bench/test_gfx906_qsa_query_swizzle_guard.py" ]; then
     if command -v c++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1; then
-        "$PY" "$REPO/bench/test_gfx906_qsa_query_swizzle_guard.py" >"$TMP/t2.log" 2>&1 \
+        "$PY" "$SRC/bench/test_gfx906_qsa_query_swizzle_guard.py" >"$TMP/t2.log" 2>&1 \
             && ok "bench/test_gfx906_qsa_query_swizzle_guard.py" \
             || { bad "bench/test_gfx906_qsa_query_swizzle_guard.py"; tail -5 "$TMP/t2.log"; }
     else
@@ -55,7 +63,7 @@ else
 fi
 
 section "the configure line and the targets"
-cmake_call=$(sed -n '/cmake -S \/src -B \/build/,/STRATA_CMAKE_ARGS}/p' "$HERE/Dockerfile")
+cmake_call=$(sed -n '/cmake -S \/src\/strata -B \/build/,/STRATA_CMAKE_ARGS}/p' "$HERE/Dockerfile")
 case "$cmake_call" in
     *-DSTRATA_HIP_GFX906=ON*) ok "carries -DSTRATA_HIP_GFX906=ON" ;;
     *) bad "the configure line does not carry -DSTRATA_HIP_GFX906=ON" ;;
@@ -152,13 +160,14 @@ grep -q 'tools/dsv41' "$HERE/Dockerfile" \
     && ok "the Dockerfile installs the vendored tools/dsv41" || bad "the Dockerfile does not install tools/dsv41"
 
 section "the compat mappings the DeepSeek sources need"
-"$PY" - "$REPO" <<'PY' && ok "every cuda*/cublas* name used by src/dsv41 is mapped for a gfx906 build" || FAILS=$((FAILS + 1))
+"$PY" - "$REPO" "$SRC" <<'PY' && ok "every cuda*/cublas* name used by src/dsv41 is mapped for a gfx906 build" || FAILS=$((FAILS + 1))
 import os
 import re
 import sys
 
-repo = sys.argv[1]
-compat = os.path.join(repo, "include/strata/platform/hip_compat")
+repo = sys.argv[1]      # this repository (m-schenker/ and its added-source-files)
+src = sys.argv[2]       # the upstream Strata tree (the strata/ submodule)
+compat = os.path.join(src, "include/strata/platform/hip_compat")
 headers = [os.path.join(compat, "strata_hip.h"), os.path.join(compat, "cublas_v2.h"),
            os.path.join(repo, "m-schenker/gfx906/added-source-files/include/strata/dsv41/hip_extra.h"),
            os.path.join(repo, "m-schenker/gfx906/added-source-files/include/strata/dsv41/hip_gfx906.h")]
@@ -185,7 +194,7 @@ for root, _dirs, files in os.walk(os.path.join(repo, "m-schenker/gfx906/added-so
             for m in ident.finditer(line):
                 name = m.group(1)
                 if name not in mapped:
-                    missing.setdefault(name, []).append(f"{os.path.relpath(path, repo)}:{n}")
+                    missing.setdefault(name, []).append(f"{os.path.relpath(path, src)}:{n}")
 if missing:
     for name, where in sorted(missing.items()):
         print(f"  unmapped {name}: {where[0]}" + (f" (+{len(where) - 1} more)" if len(where) > 1 else ""))
@@ -217,7 +226,7 @@ else
     mkdir -p "$work/m-schenker"
     cp -a "$HERE" "$work/m-schenker/gfx906"
     for d in include src tools third_party cmake CMakeLists.txt bench; do
-        [ -e "$REPO/$d" ] && cp -a "$REPO/$d" "$work/$d"
+        [ -e "$SRC/$d" ] && cp -a "$SRC/$d" "$work/$d"
     done
     if sh "$work/m-schenker/gfx906/apply-source-patches.sh" "$work" >"$TMP/apply.log" 2>&1; then
         ok "added-source-files/ and the patches apply to a clean copy of the sources"

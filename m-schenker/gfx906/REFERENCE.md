@@ -20,7 +20,7 @@ container serves one model of either family, and the settings that only one engi
 **(DeepSeek)** below.
 
 gfx906 is an opt-in, community-tested backend: the maintainers own no gfx906 card. Read
-[docs/AMD_HIP.md](../../docs/AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source), and
+[strata/docs/AMD_HIP.md](../../strata/docs/AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source), and
 "What this build is verified to do" below before you rely on it — then measure on your own hardware.
 
 ## Which engine gets which model
@@ -30,8 +30,9 @@ gfx906 is an opt-in, community-tested backend: the maintainers own no gfx906 car
 | Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` 0.1.61 | `tools/iq_pack.py` | built from this tree; `strata --families` in the image lists what the binary runs |
 | DeepSeek-V4.1-Flash | `strata-dsv41` 0.1.59 | `tools/dsv41/pack_gguf.py` | **vendored** (see below); 257 GB (2.00 bpw), 274 GB (2.25 bpw) or 508 GB (UD-Q8_K_XL) of GGUF; the experts stream from VRAM, RAM and the disk |
 
-The Qwen path is built from the sources in this repository. The DeepSeek path no longer is: upstream removed the engine
-in **v0.2.14** (commit series "DeepSeek out (1/7)..(7/7)"), so this folder carries the last tree that had it —
+The Qwen path is built from the sources of the `strata/` submodule — the upstream tree, pinned to a release tag. The
+DeepSeek path no longer is: upstream removed the engine in **v0.2.14** (commit series "DeepSeek out (1/7)..(7/7)"), so
+this folder carries the last tree that had it —
 
 ```
 added-source-files/src/dsv41/          the engine (v0.2.13, 0.1.59, MIT, from Project Maya's maya-ds4)
@@ -67,7 +68,7 @@ SDK tarball:
 https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx906-<version>.tar.gz
 ```
 
-- `docs/AMD_HIP.md` recommends a community ROCm image (`mixa3607/rocm-gfx906`) because AMD's older ROCm releases dropped
+- `strata/docs/AMD_HIP.md` recommends a community ROCm image (`mixa3607/rocm-gfx906`) because AMD's older ROCm releases dropped
   gfx906 libraries. TheRock has a gfx906 target again, so this folder uses it and needs no third-party image.
 - **The tarball is published, not tested on the card.** TheRock's `SUPPORTED_GPUS.md` marks gfx906 (GCN5.1) *Build
   Passing* and **not** *Sanity Tested*: AMD's CI produces the artifact but does not run it on an MI50. The Dockerfile
@@ -117,7 +118,7 @@ m-schenker/gfx906/build-image.sh
 | `ROCM_TARBALL` / `ROCM_TARBALL_URL` | – | the file name, or the whole URL (a mirror, a local file server, an older release) |
 | `ROCM_TARBALL_SHA256` | – | verify the download; without it the build logs that it was not checked |
 | `ROCM_ROOT` | `/opt/rocm` | where ROCm lands inside the image |
-| `LLAMA_CPP_REF` | the commit in [third_party/ggml/VERSION.txt](../../third_party/ggml/VERSION.txt) | ggml's source, and `gguf-py` for the packers |
+| `LLAMA_CPP_REF` | the commit in [strata/third_party/ggml/VERSION.txt](../../strata/third_party/ggml/VERSION.txt) | ggml's source, and `gguf-py` for the packers |
 | `STRATA_PORTABLE` | `ON` | one binary for older CPUs (AVX2 floor) |
 | `STRATA_BUILD_JOBS` / `STRATA_CMAKE_ARGS` | – | compile jobs / extra CMake flags |
 
@@ -128,16 +129,16 @@ Three stages:
 1. **`rocm`** — the TheRock tarball unpacked at `/opt/rocm`, its layout checked, the compiler and device-library paths
    resolved into `/opt/rocm/.strata-rocm-info`, the toolchain proved with a C link and a gfx906 `.hip` compile.
 2. **`builder`** — llama.cpp at the pinned commit, `m-schenker/gfx906/apply-source-patches.sh` (`added-source-files/`,
-   then the patches), the repository's two device-free source checks, then
+   then the patches, into a copy of the `strata/` tree), the tree's two device-free source checks, then
 
    ```
-   cmake -S /src -B /build -G Ninja \
+   cmake -S /src/strata -B /build -G Ninja \
      -DCMAKE_BUILD_TYPE=Release -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF -DSTRATA_BUILD_DSV41=ON \
      -DCMAKE_HIP_ARCHITECTURES=gfx906 -DGPU_TARGETS=gfx906 ... (compiler, device libs, pinned llama.cpp)
    cmake --build /build --target strata strata-dsv41 strata-device
    ```
 
-   The configure line is the one from `docs/AMD_HIP.md`, with the compiler and device libraries the `rocm` stage found,
+   The configure line is the one from `strata/docs/AMD_HIP.md`, with the compiler and device libraries the `rocm` stage found,
    plus `-DSTRATA_BUILD_TESTS=OFF`, `-DSTRATA_PORTABLE=ON` and `-DSTRATA_GGML_DIR` pointing at the pinned checkout. It
    deliberately does **not** pass `-DSTRATA_ENABLE_HIP=ON` (that is the wave32 RDNA backend and is refused beside
    gfx906) or `-DSTRATA_PREFILL_MMQ=ON` (fatal without it).
@@ -158,7 +159,7 @@ Both cost a failed build once; the image now sets them, and the `rocm` stage che
 This is the long step, and it builds **two engines** now: each HIP translation unit is compiled twice (host and gfx906
 device code), `src/kernels/cuda/iq_kernels.cu` is the Qwen engine's largest file, and `src/dsv41/ds4_model.cu` alone is
 550 KB of source. It is the step that needs RAM, too: the repository's own recipes build with `-j2`
-(`docs/AMD_HIP.md`) and its release script with `JOBS=16` (`packaging/build_hip_linux.sh`). The image therefore defaults
+(`strata/docs/AMD_HIP.md`) and its release script with `JOBS=16` (`packaging/build_hip_linux.sh`). The image therefore defaults
 to **16 jobs**, not to `nproc`, and `STRATA_BUILD_JOBS` overrides it:
 
 ```sh
@@ -198,7 +199,7 @@ Everything about this container that can be checked without Docker and without a
 m-schenker/gfx906/verify-container-files.sh
 ```
 
-It compares the pinned llama.cpp commit across this folder and `third_party/ggml/VERSION.txt`, runs the repository's
+It compares the pinned llama.cpp commit across this folder and `strata/third_party/ggml/VERSION.txt`, runs the tree's
 two gfx906 source checks, asserts the configure line carries `STRATA_HIP_GFX906` and `STRATA_BUILD_DSV41` and neither
 `STRATA_ENABLE_HIP` nor `STRATA_PREFILL_MMQ`, checks that every `cuda*`/`cublas*` name the DeepSeek sources use is
 mapped, checks the patch set (every patch tagged and applying, a rebuilt tree handled), the vendored engine (sources,
@@ -496,7 +497,7 @@ pipelining flags when the model fits on both cards:
       STRATA_ARENA_MMAP: "1"
 ```
 
-`docs/AMD_HIP.md` describes what pipelining and `--trim-stage-weights` do. Whether they help on your cards is a
+`strata/docs/AMD_HIP.md` describes what pipelining and `--trim-stage-weights` do. Whether they help on your cards is a
 measurement, not a number to be copied — see "Measuring on your hardware" below. For a DeepSeek set, two cards are
 `GPUS=0,1` and nothing else: the engine places the experts across both by itself.
 
@@ -585,7 +586,7 @@ What the code the DeepSeek path had to change still means:
 
 ## What is not here
 
-- **No vision on the Qwen path.** `--vision` is not done on gfx906 (`docs/AMD_HIP.md`), so a Qwen config carries no
+- **No vision on the Qwen path.** `--vision` is not done on gfx906 (`strata/docs/AMD_HIP.md`), so a Qwen config carries no
   `vision` section. The DeepSeek engine has its own tower, built but not run here (`VISION=off`).
 - **No Qwen3.6.** That engine calls cuBLAS entry points the wave64 compat layer does not map; `strata --families` in the
   image lists what the binary runs.
@@ -595,15 +596,17 @@ What the code the DeepSeek path had to change still means:
   serve one.
 - **No `strata launch` / `strata` Terminal.** There is no signed engine package for gfx906, so the Terminal's launch,
   update and connect flows do not apply. This image is the equivalent: `serve` + `pack` + `mtp`.
-- **No wave32 cards.** An RDNA card is refused by these binaries; use the repository's `docker/Dockerfile` with the
+- **No wave32 cards.** An RDNA card is refused by these binaries; use `strata/docker/Dockerfile` from the tree with the
   `rocm-gfx110x`/`rocm-gfx120x` engine packages for those.
 - **No automatic tuning table.** hipBLASLt is not used on gfx906.
 
 ## Patches
 
-The image is built from a clean copy of the repository. A new file goes in `added-source-files/`, a change to an
-existing one in `patches/*.patch`, and `apply-source-patches.sh` puts both in place before CMake. Each patch says at the
-top which backend it belongs to (`# backend: both | ds41 | qwen`), and its file name repeats it:
+The image is built from a clean copy of the `strata/` tree. A new file goes in `added-source-files/`, a change to an
+existing one in `patches/*.patch`, and `apply-source-patches.sh` puts both in place before CMake. Nothing in `strata/`
+is edited: to move to a newer release, check the submodule out at the new tag and refresh the patches (README.md, "the
+submodule"; patches/README.md, "When upstream moves again"). Each patch says at the top which backend it belongs to
+(`# backend: both | ds41 | qwen`), and its file name repeats it:
 
 | Patch | Backend | What it does |
 | --- | --- | --- |
@@ -617,7 +620,7 @@ what each one does and why. What patches `0003`-`0006` did against the 0.2.7 tre
 `patches/optional/0007-qwen-gfx906-attn-query-swizzle-default.patch` is **qwen**-only and **not applied**:
 `STRATA_GFX906_ATTN_QUERY_SWIZZLE` on by default (unset = on, `0`/`false`/empty = off). Upstream's own bench is why it
 exists: +14.6% on the QSA attention component, +1.19% prompt, −1.05% latency, token ids unchanged
-(`bench/results/2026-10-08-gfx906-qsa-query-swizzle`). To use it, copy it into `patches/` and rebuild
+(`strata/bench/results/2026-10-08-gfx906-qsa-query-swizzle`). To use it, copy it into `patches/` and rebuild
 (`patches/README.md`); the compose file already sets the same switch at run time.
 
 `added-source-files/include/strata/dsv41/hip_gfx906.h` is the one new file: `hip_extra.h`'s mappings plus the few names

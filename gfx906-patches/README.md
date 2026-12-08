@@ -48,6 +48,9 @@ image is built from it as it is. This folder's own changes live in `patches/` (a
 rebuild therefore always produces the pinned sources plus this folder's patches, and a port to a newer Strata is a
 submodule bump plus a refreshed patch set — see [patches/README.md](patches/README.md), "When upstream moves again".
 
+`git submodule status` prints the pin (the commit and the tag it lands on); `git -C strata describe --tags` names the
+release. The bump itself is three commands plus the patch refresh, in that same section of patches/README.md.
+
 ## Which model goes with which engine
 
 | Model | Engine | Pack written by `pack` |

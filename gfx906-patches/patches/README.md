@@ -104,17 +104,47 @@ than here, unless the container cannot work without it.
 
 ## When upstream moves again
 
-The tree is the `strata/` submodule, so a new Strata is a new commit for it and nothing else in this repository changes:
+The tree is the `strata/` submodule, so a new Strata is a new commit for it and nothing else in this repository changes.
+
+### What is pinned, and how to see it
 
 ```sh
-cd strata
-git fetch --tags
-git checkout v0.2.16            # the release you want; it prints a detached-HEAD note, which is expected
-cd ..
-gfx906-patches/verify-container-files.sh      # do the patches still apply to it?
-git add strata
-git commit -m "[gfx906] strata v0.2.16"
+git submodule status              # " c7757280… strata (v0.2.15)" - the pointer and the tag it lands on
+git -C strata describe --tags     # v0.2.15
+git -C strata status --porcelain  # nothing: the tree IS that tag, not a modified copy of it
 ```
+
+The pin is a gitlink in this repository's commit: nothing inside `strata/` is committed here, and `.gitmodules` does not
+change on a bump.
+
+### Pinning a newer release
+
+```sh
+git -C strata fetch --tags
+git -C strata checkout v0.2.29                  # the tag you want; a detached HEAD is expected here
+git -C strata diff --stat v0.2.15..v0.2.29 | tail -3     # what upstream actually changed
+gfx906-patches/verify-container-files.sh                  # does the patch set still apply?
+git add strata
+git commit -m "[gfx906] strata v0.2.29"
+```
+
+`git -C strata` runs the submodule's git, so none of this needs a `cd`, and pinning to a tag rather than a branch is
+deliberate: the image is built from a release, and `git describe --tags` can then name what is pinned. A commit works
+too (`git -C strata checkout <sha>`) - it just cannot be named.
+
+### What else a bump touches
+
+The pin is the tree. These are the values this folder states by hand, and a bump that misses them leaves the docs and
+the image labels claiming the old release:
+
+| Where | What |
+| --- | --- |
+| `build-image.sh` | `TAG=${TAG:-0.2.15}`, the image tag a plain build produces |
+| `docker-compose.yml` | `image: ${STRATA_IMAGE:-strata-gfx906:0.2.15}` |
+| `Dockerfile` | `ARG STRATA_VERSION=0.1.61`, the image label - the tree's own `project()` version |
+| `README.md`, `REFERENCE.md` | the release and engine numbers in the text, and the evidence under "What this build is verified to do", which is a measurement of one specific build |
+
+### When a patch no longer applies
 
 A patch that no longer matches is the normal case on that move. `verify-container-files.sh` names it, its "the patch
 set" section being the one that applies every patch to a clean copy of the tree; refresh it with

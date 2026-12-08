@@ -82,19 +82,27 @@ rlimit type 8: operation not permitted`. Requirements, the full walkthrough and 
 ## The upstream sources
 
 The Strata sources themselves are not in this repository: they are the **`strata/` git submodule**, pinned to an
-upstream release tag. That is what makes a port to a newer Strata a one-line diff - bump the submodule pointer, refresh
-the patches, rebuild:
+upstream release tag (`v0.2.15` as of this commit). That is what makes a port to a newer Strata a one-line diff - bump
+the submodule pointer, refresh the patches, rebuild:
 
 ```sh
-git clone --recurse-submodules https://github.com/xXPOLYGONXx/Strata-gfx906      # or, in an existing clone:
+git clone --recurse-submodules https://github.com/xXPOLYGONXx/Strata-gfx906   # or, in an existing clone:
 git submodule update --init strata
 
-cd strata && git fetch --tags && git checkout v0.2.16 && cd ..                     # the new release
-gfx906-patches/verify-container-files.sh                                      # do the patches still apply?
-git add strata && git commit -m "[gfx906] strata v0.2.16"
+git -C strata describe --tags             # what is pinned now
+
+git -C strata fetch --tags
+git -C strata checkout v0.2.29            # the tag you want (v0.2.29 is the newest upstream release)
+gfx906-patches/verify-container-files.sh  # do the patches still apply? it names any that do not
+git add strata
+git commit -m "[gfx906] strata v0.2.29"
 ```
+
+`git -C strata` runs the submodule's git, so none of that needs a `cd`. The pin is a gitlink in this repository's
+commit: nothing inside `strata/` is committed here, and `.gitmodules` does not change on a bump.
 
 Their README, docs and licence live there: [`strata/README.md`](strata/README.md),
 [`strata/docs/`](strata/docs), [`strata/LICENSE`](strata/LICENSE). Nothing in `strata/` is edited - see
-[`gfx906-patches/patches/README.md`](gfx906-patches/patches/README.md) for why, and for how a change is carried
-instead.
+[`gfx906-patches/patches/README.md`](gfx906-patches/patches/README.md) for why, for how a change is carried instead, and
+for [the whole bump](gfx906-patches/patches/README.md#when-upstream-moves-again): the patch refresh, and the version
+strings in `gfx906-patches/` that a bump also updates.

@@ -605,9 +605,10 @@ What the code the DeepSeek path had to change still means:
 
 The image is built from a clean copy of the `strata/` tree. A new file goes in `added-source-files/`, a change to an
 existing one in `patches/*.patch`, and `apply-source-patches.sh` puts both in place before CMake. Nothing in `strata/`
-is edited: to move to a newer release, check the submodule out at the new tag and refresh the patches (README.md, "the
-submodule"; patches/README.md, "When upstream moves again"). Each patch says at the top which backend it belongs to
-(`# backend: both | ds41 | qwen`), and its file name repeats it:
+is edited: to move to a newer release, check the submodule out at the new tag and refresh the patches (README.md,
+"What is in this folder"; patches/README.md, "When upstream moves again", which also lists the version strings a bump
+updates). Each patch says at the top which backend it belongs to (`# backend: both | ds41 | qwen`), and its file name
+repeats it:
 
 | Patch | Backend | What it does |
 | --- | --- | --- |

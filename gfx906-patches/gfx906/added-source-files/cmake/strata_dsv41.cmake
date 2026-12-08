@@ -5,7 +5,7 @@
 # entry is left for Strata 0.2.13 and earlier.  This container still serves DeepSeek-V4.1-Flash on the MI50s, so the
 # engine comes back as vendored sources:
 #
-#   src/dsv41/            m-schenker/gfx906/added-source-files/src/dsv41 (v0.2.13's tree, MIT, Project Maya's maya-ds4)
+#   src/dsv41/            gfx906-patches/gfx906/added-source-files/src/dsv41 (v0.2.13's tree, MIT, Project Maya's maya-ds4)
 #   tools/dsv41/          .../added-source-files/tools/dsv41 (the packer and its helpers)
 #   cmake/strata_dsv41.cmake   this file, installed by apply-source-patches.sh
 #
@@ -39,7 +39,7 @@ macro(strata_dsv41_engine)
   if(NOT EXISTS ${_dsv41}/ds4_main.cpp)
     message(FATAL_ERROR
       "STRATA_BUILD_DSV41=ON but src/dsv41 is not in this tree.  The engine is vendored by this container: run "
-      "m-schenker/gfx906/apply-source-patches.sh <tree> (the image does it before CMake), or check out v0.2.13 and "
+      "gfx906-patches/gfx906/apply-source-patches.sh <tree> (the image does it before CMake), or check out v0.2.13 and "
       "copy its src/dsv41 there.")
   endif()
 

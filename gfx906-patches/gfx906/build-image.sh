@@ -4,16 +4,16 @@
 # `docker compose build` sends this repository as the context, .git folders included (the upstream submodule's history is
 # 40+ MB that the build never reads).  This script copies the tree without .git, build folders and virtualenvs into a
 # temporary folder and builds from there, so a build always starts from the sources on disk - the upstream tree in
-# strata/ (the submodule) and the patches in m-schenker/gfx906/patches included.
+# strata/ (the submodule) and the patches in gfx906-patches/gfx906/patches included.
 #
 # The submodule must be there: git submodule update --init strata
 #
-#   m-schenker/gfx906/build-image.sh                       # image strata-gfx906:0.2.15
-#   IMAGE=strata-gfx906 TAG=dev m-schenker/gfx906/build-image.sh
-#   m-schenker/gfx906/build-image.sh --no-cache --build-arg STRATA_BUILD_JOBS=8
+#   gfx906-patches/gfx906/build-image.sh                       # image strata-gfx906:0.2.15
+#   IMAGE=strata-gfx906 TAG=dev gfx906-patches/gfx906/build-image.sh
+#   gfx906-patches/gfx906/build-image.sh --no-cache --build-arg STRATA_BUILD_JOBS=8
 #
 # Extra arguments go to `docker build`.  A machine without network cannot build this image: the pinned llama.cpp and
-# the Python requirements are fetched.  See m-schenker/gfx906/README.md.
+# the Python requirements are fetched.  See gfx906-patches/gfx906/README.md.
 set -euo pipefail
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -50,10 +50,10 @@ tar -C "$REPO" -cf - \
 
 echo "[i] docker build -t ${IMAGE}:${TAG}" >&2
 docker build \
-    -f "$CTX/m-schenker/gfx906/Dockerfile" \
+    -f "$CTX/gfx906-patches/gfx906/Dockerfile" \
     -t "${IMAGE}:${TAG}" \
     "$@" \
     "$CTX"
 
 echo "[i] built ${IMAGE}:${TAG}" >&2
-echo "[i] next: docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata pack" >&2
+echo "[i] next: docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack" >&2

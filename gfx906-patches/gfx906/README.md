@@ -10,7 +10,7 @@ strata-dsv41    the DeepSeek engine  a DeepSeek-V4.1-Flash GGUF, packed by tools
 ```
 
 Upstream removed the DeepSeek engine from the source tree in v0.2.14 ("DeepSeek out" 1/7..7/7), so this container
-carries the last tree that had it — v0.2.13's `src/dsv41`, its tools and its server package — inside `m-schenker/gfx906`.
+carries the last tree that had it — v0.2.13's `src/dsv41`, its tools and its server package — inside `gfx906-patches/gfx906`.
 The Qwen engine is built from the 0.2.15 sources as they are. That split is the one thing to know about this folder; the
 rest of the guide is the same for both families, and [REFERENCE.md](REFERENCE.md) explains the vendoring in detail.
 
@@ -69,7 +69,7 @@ submodule bump plus a refreshed patch set — see [patches/README.md](patches/RE
 
 ## Quick start
 
-All commands are run from the repository root, the folder that contains `m-schenker/` and the `strata/` submodule. In a
+All commands are run from the repository root, the folder that contains `gfx906-patches/` and the `strata/` submodule. In a
 fresh clone, fill the submodule in first (one command, once):
 
 ```sh
@@ -85,7 +85,7 @@ cd Strata-gfx906
 ### 1. Build the image
 
 ```sh
-m-schenker/gfx906/build-image.sh
+gfx906-patches/gfx906/build-image.sh
 ```
 
 That produces `strata-gfx906:0.2.15`. It is the long step — both engines are compiled, and each HIP source file twice
@@ -93,9 +93,9 @@ That produces `strata-gfx906:0.2.15`. It is the long step — both engines are c
 only stages the context without `.git` first:
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml build
-IMAGE=strata-gfx906 TAG=dev m-schenker/gfx906/build-image.sh          # another tag
-m-schenker/gfx906/build-image.sh --build-arg STRATA_BUILD_JOBS=8      # fewer compile jobs, less RAM
+docker compose -f gfx906-patches/gfx906/docker-compose.yml build
+IMAGE=strata-gfx906 TAG=dev gfx906-patches/gfx906/build-image.sh          # another tag
+gfx906-patches/gfx906/build-image.sh --build-arg STRATA_BUILD_JOBS=8      # fewer compile jobs, less RAM
 ```
 
 If the compile stops with `Killed` or `out of memory`, the build needs fewer jobs; if it stops with a wall of warnings,
@@ -115,7 +115,7 @@ stops and lists them, and `MODEL_GGUF` (the shard 1) or `MODEL_DIR` (a sub-folde
 ### 3. Write the settings file
 
 ```sh
-cp m-schenker/gfx906/.env.example m-schenker/gfx906/.env
+cp gfx906-patches/gfx906/.env.example gfx906-patches/gfx906/.env
 ```
 
 `docker compose` reads `.env` from beside the compose file, so nothing has to be exported. The three lines worth
@@ -136,14 +136,14 @@ try the image out but rarely where the models are.
 ### 4. Pack the model (once per model)
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata pack
+docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack
 ```
 
 For a DeepSeek set this writes an index of a few MB into `/data/packs/dsv41` — the GGUF files are read, never changed.
 For a Qwen model it writes about 1.4 GB into `/data/packs/default`. Seconds, not minutes. The pack's description:
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata info
+docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata info
 ```
 
 A `MISSING` line in a DeepSeek pack's description means the pack and the files disagree: make the pack again.
@@ -151,8 +151,8 @@ A `MISSING` line in a DeepSeek pack's description means the pack and the files d
 ### 5. Start it
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml up -d
-docker compose -f m-schenker/gfx906/docker-compose.yml logs -f
+docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
+docker compose -f gfx906-patches/gfx906/docker-compose.yml logs -f
 ```
 
 The first start writes the run config (`/data/config/strata.json` or `strata-dsv41.json`) and an API key in
@@ -164,7 +164,7 @@ the RAM and where the model lives. The `docker compose ps` STATUS column is the 
 ### 6. Use it
 
 ```sh
-KEY=$(docker compose -f m-schenker/gfx906/docker-compose.yml exec -T strata cat /data/state/api-key)
+KEY=$(docker compose -f gfx906-patches/gfx906/docker-compose.yml exec -T strata cat /data/state/api-key)
 
 curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $KEY"
 
@@ -179,18 +179,18 @@ you set `STRATA_BIND=0.0.0.0`; an API key is made either way.
 ### 7. Stop, restart, clean up
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml stop       # keep the container and the data
-docker compose -f m-schenker/gfx906/docker-compose.yml down       # remove the container, keep the data
+docker compose -f gfx906-patches/gfx906/docker-compose.yml stop       # keep the container and the data
+docker compose -f gfx906-patches/gfx906/docker-compose.yml down       # remove the container, keep the data
 ```
 
 `/data` is a host folder (`STRATA_DATA_DIR`), so the API key, the logs and the packs survive `down`. Delete that folder
 only when you mean to start over.
 
-Because the `-f m-schenker/gfx906/docker-compose.yml` is long, most people put it in an alias or a two-line wrapper
+Because the `-f gfx906-patches/gfx906/docker-compose.yml` is long, most people put it in an alias or a two-line wrapper
 script for their box:
 
 ```sh
-alias sc='docker compose -f m-schenker/gfx906/docker-compose.yml'
+alias sc='docker compose -f gfx906-patches/gfx906/docker-compose.yml'
 sc up -d
 sc run --rm strata info
 ```
@@ -199,10 +199,10 @@ sc run --rm strata info
 
 | Task | Command |
 | --- | --- |
-| Build the image | `m-schenker/gfx906/build-image.sh` |
-| Build via compose | `docker compose -f m-schenker/gfx906/docker-compose.yml build` |
-| Pack the model | `docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata pack` |
-| Pack, then the Qwen draft layer | `docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata prepare` |
+| Build the image | `gfx906-patches/gfx906/build-image.sh` |
+| Build via compose | `docker compose -f gfx906-patches/gfx906/docker-compose.yml build` |
+| Pack the model | `docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack` |
+| Pack, then the Qwen draft layer | `docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata prepare` |
 | Start / stop / remove | `… up -d` / `… stop` / `… down` |
 | Follow the log | `… logs -f` |
 | The pack's description (DeepSeek) or the engine's families (Qwen) | `… run --rm strata info` |
@@ -212,10 +212,10 @@ sc run --rm strata info
 | The run config in use | `… run --rm strata config` |
 | The health check by hand | `docker exec strata /opt/strata/container-healthcheck.sh` (the running container; `strata` is its name) |
 | A shell in the container | `… run --rm strata shell` |
-| Check this folder without Docker or a GPU | `m-schenker/gfx906/verify-container-files.sh` |
+| Check this folder without Docker or a GPU | `gfx906-patches/gfx906/verify-container-files.sh` |
 | Show the resolved compose file | `… config` |
 
-where `…` is `docker compose -f m-schenker/gfx906/docker-compose.yml`.
+where `…` is `docker compose -f gfx906-patches/gfx906/docker-compose.yml`.
 
 ### Worked example: DeepSeek-V4.1-Flash on every card
 
@@ -228,9 +228,9 @@ export STRATA_DATA_DIR=$HOME/.strata/deepseek                          # config,
 export MODEL_GGUF=/models/DeepSeek-V4.1-Flash-UD-Q8_K_XL-00001-of-00009.gguf
 export CONTEXT=8192 CPUSET=0-31      # CPUSET: the threads to give the engine — 0-31 is every thread on a 32-thread host
 
-docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata info
-docker compose -f m-schenker/gfx906/docker-compose.yml up -d
-docker compose -f m-schenker/gfx906/docker-compose.yml logs -f
+docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata info
+docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
+docker compose -f gfx906-patches/gfx906/docker-compose.yml logs -f
 ```
 
 `MODEL_GGUF` is the path **inside** the container (`/models/...`), not on the host: `STRATA_MODEL_DIR` is the host
@@ -264,14 +264,14 @@ the same list with a comment per line.
 Change one setting for one start without editing anything:
 
 ```sh
-CONTEXT=16384 docker compose -f m-schenker/gfx906/docker-compose.yml up -d
+CONTEXT=16384 docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
 ```
 
 The run config is written on the first start and reused after that, so a setting changed later does not reach the engine
 until you ask for a rewrite:
 
 ```sh
-STRATA_CONFIG_RESET=1 docker compose -f m-schenker/gfx906/docker-compose.yml up -d
+STRATA_CONFIG_RESET=1 docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
 ```
 
 ## If something goes wrong

@@ -1,17 +1,17 @@
 #!/bin/sh
 # apply-source-patches.sh - apply the patches for a gfx906 build to a Strata source tree, in file-name order.
 #
-#   sh m-schenker/gfx906/apply-source-patches.sh [SOURCE_TREE]
+#   sh gfx906-patches/gfx906/apply-source-patches.sh [SOURCE_TREE]
 #
-# SOURCE_TREE defaults to strata/, the upstream Strata tree as a git submodule beside m-schenker/ (init it with
+# SOURCE_TREE defaults to strata/, the upstream Strata tree as a git submodule beside gfx906-patches/ (init it with
 # `git submodule update --init`).  Pass a path to patch another tree: a tarball, a newer release, a staging copy.
 #
 # The image is built from a clean tree: nothing in it is edited by hand, so a container can always be rebuilt against the
 # current sources.  A change this container needs (or a local fix someone wants to try) lives as a patch file instead
 # of an edit.
 #
-#   m-schenker/gfx906/added-source-files/<path>     copied to <tree>/<path>     (new files; the dsv41 gfx906 header)
-#   m-schenker/gfx906/patches/*.patch  applied, in name order
+#   gfx906-patches/gfx906/added-source-files/<path>     copied to <tree>/<path>     (new files; the dsv41 gfx906 header)
+#   gfx906-patches/gfx906/patches/*.patch  applied, in name order
 #
 # each patch says at the top which backend it belongs to:
 #
@@ -30,12 +30,12 @@ FILES=${FILES_DIR:-$HERE/added-source-files}
 
 say() { printf '%s\n' "$*" >&2; }
 
-# the tree to patch: strata/, the upstream submodule beside m-schenker/, unless one was passed
+# the tree to patch: strata/, the upstream submodule beside gfx906-patches/, unless one was passed
 ROOT=${1:-$HERE/../../strata}
 [ -d "$ROOT" ] || {
     say "[X] no Strata source tree at $ROOT"
     say "    the tree is the upstream submodule: git submodule update --init strata"
-    say "    or name one: sh m-schenker/gfx906/apply-source-patches.sh <tree>"
+    say "    or name one: sh gfx906-patches/gfx906/apply-source-patches.sh <tree>"
     exit 1
 }
 ROOT=$(CDPATH= cd -- "$ROOT" && pwd)
@@ -85,8 +85,8 @@ apply_patch() {
         return 0
     fi
     say "[X] $(basename "$p") does not apply to this tree.  Refresh it against the current sources:"
-    say "    cd <tree> && git apply m-schenker/gfx906/patches/$(basename "$p")   # fix the rejects, then"
-    say "    git diff > m-schenker/gfx906/patches/$(basename "$p")"
+    say "    cd <tree> && git apply gfx906-patches/gfx906/patches/$(basename "$p")   # fix the rejects, then"
+    say "    git diff > gfx906-patches/gfx906/patches/$(basename "$p")"
     exit 1
 }
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # verify-container-files.sh - everything about this container that can be checked without Docker and without a GPU.
 #
-#   m-schenker/gfx906/verify-container-files.sh
+#   gfx906-patches/gfx906/verify-container-files.sh
 #
 # It compares the pinned llama.cpp commit across this folder and strata/third_party/ggml/VERSION.txt, runs the repository's
 # two gfx906 source checks, asserts the configure line carries STRATA_HIP_GFX906 and STRATA_BUILD_DSV41 (and neither
@@ -97,13 +97,13 @@ grep -q '/build/strata-dsv41 /opt/strata/engine/strata-dsv41' "$HERE/Dockerfile"
     && ok "copies strata-dsv41 into the runtime image" || bad "strata-dsv41 is not copied into the runtime image"
 
 section "the files the Dockerfile takes from this folder"
-# Every m-schenker/gfx906/<name> the Dockerfile mentions has to exist: a rename in this folder that misses a COPY line
+# Every gfx906-patches/gfx906/<name> the Dockerfile mentions has to exist: a rename in this folder that misses a COPY line
 # would otherwise only show up as a failed build half an hour in.
-refs=$(grep -o 'm-schenker/gfx906/[A-Za-z0-9._-]*' "$HERE/Dockerfile" | sort -u)
+refs=$(grep -o 'gfx906-patches/gfx906/[A-Za-z0-9._-]*' "$HERE/Dockerfile" | sort -u)
 [ -n "$refs" ] && ok "the Dockerfile names $(printf '%s' "$refs" | wc -l | tr -d ' ') file(s) here" \
-    || bad "the Dockerfile names no file in m-schenker/gfx906"
+    || bad "the Dockerfile names no file in gfx906-patches/gfx906"
 for ref in $refs; do
-    f=${ref#m-schenker/gfx906/}
+    f=${ref#gfx906-patches/gfx906/}
     if [ -e "$HERE/$f" ]; then ok "Dockerfile: $ref exists"; else bad "Dockerfile names $ref, which is not there"; fi
 done
 grep -q 'ENTRYPOINT \[.*container-entrypoint.sh' "$HERE/Dockerfile" \
@@ -165,12 +165,12 @@ import os
 import re
 import sys
 
-repo = sys.argv[1]      # this repository (m-schenker/ and its added-source-files)
+repo = sys.argv[1]      # this repository (gfx906-patches/ and its added-source-files)
 src = sys.argv[2]       # the upstream Strata tree (the strata/ submodule)
 compat = os.path.join(src, "include/strata/platform/hip_compat")
 headers = [os.path.join(compat, "strata_hip.h"), os.path.join(compat, "cublas_v2.h"),
-           os.path.join(repo, "m-schenker/gfx906/added-source-files/include/strata/dsv41/hip_extra.h"),
-           os.path.join(repo, "m-schenker/gfx906/added-source-files/include/strata/dsv41/hip_gfx906.h")]
+           os.path.join(repo, "gfx906-patches/gfx906/added-source-files/include/strata/dsv41/hip_extra.h"),
+           os.path.join(repo, "gfx906-patches/gfx906/added-source-files/include/strata/dsv41/hip_gfx906.h")]
 mapped = set()
 for h in headers:
     if not os.path.isfile(h):
@@ -183,7 +183,7 @@ for h in headers:
 
 ident = re.compile(r"\b(cuda[A-Z]\w*|CUBLAS_\w+|CUDA_R_\w+|cublas[A-Z]\w*)\b")
 missing = {}
-for root, _dirs, files in os.walk(os.path.join(repo, "m-schenker/gfx906/added-source-files/src/dsv41")):
+for root, _dirs, files in os.walk(os.path.join(repo, "gfx906-patches/gfx906/added-source-files/src/dsv41")):
     for f in files:
         if not f.endswith((".cu", ".cuh", ".hpp", ".inc", ".cpp")):
             continue
@@ -223,14 +223,14 @@ if [ "$have_tool" = "0" ]; then
     skip "neither git nor patch is on this machine: the patches are not applied here"
 else
     work="$TMP/tree"
-    mkdir -p "$work/m-schenker"
-    cp -a "$HERE" "$work/m-schenker/gfx906"
+    mkdir -p "$work/gfx906-patches"
+    cp -a "$HERE" "$work/gfx906-patches/gfx906"
     for d in include src tools third_party cmake CMakeLists.txt bench; do
         [ -e "$SRC/$d" ] && cp -a "$SRC/$d" "$work/$d"
     done
-    if sh "$work/m-schenker/gfx906/apply-source-patches.sh" "$work" >"$TMP/apply.log" 2>&1; then
+    if sh "$work/gfx906-patches/gfx906/apply-source-patches.sh" "$work" >"$TMP/apply.log" 2>&1; then
         ok "added-source-files/ and the patches apply to a clean copy of the sources"
-        if sh "$work/m-schenker/gfx906/apply-source-patches.sh" "$work" >"$TMP/apply2.log" 2>&1; then
+        if sh "$work/gfx906-patches/gfx906/apply-source-patches.sh" "$work" >"$TMP/apply2.log" 2>&1; then
             ok "a second run skips them (a rebuilt tree is handled)"
         else
             bad "a second run fails (the 'already applied' path is broken)"; tail -5 "$TMP/apply2.log"

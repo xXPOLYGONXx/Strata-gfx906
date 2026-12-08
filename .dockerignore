@@ -2,7 +2,7 @@
 # /data volume).
 #
 # This file sits at the checkout root, not in the tree: the engine sources are the strata/ submodule and this fork's own
-# files are in m-schenker/, so the tree's exclusions carry its prefix.
+# files are in gfx906-patches/, so the tree's exclusions carry its prefix.
 .git
 strata/.git
 

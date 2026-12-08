@@ -101,13 +101,13 @@ README.md has the build step and its two commands. This section is what they tak
 stages and the log.
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml build
+docker compose -f gfx906-patches/gfx906/docker-compose.yml build
 ```
 
 or, for a smaller build context (this repository's `.git` is not sent to the daemon):
 
 ```sh
-m-schenker/gfx906/build-image.sh
+gfx906-patches/gfx906/build-image.sh
 ```
 
 | Argument | Default | What it does |
@@ -128,7 +128,7 @@ Three stages:
 
 1. **`rocm`** — the TheRock tarball unpacked at `/opt/rocm`, its layout checked, the compiler and device-library paths
    resolved into `/opt/rocm/.strata-rocm-info`, the toolchain proved with a C link and a gfx906 `.hip` compile.
-2. **`builder`** — llama.cpp at the pinned commit, `m-schenker/gfx906/apply-source-patches.sh` (`added-source-files/`,
+2. **`builder`** — llama.cpp at the pinned commit, `gfx906-patches/gfx906/apply-source-patches.sh` (`added-source-files/`,
    then the patches, into a copy of the `strata/` tree), the tree's two device-free source checks, then
 
    ```
@@ -163,7 +163,7 @@ device code), `src/kernels/cuda/iq_kernels.cu` is the Qwen engine's largest file
 to **16 jobs**, not to `nproc`, and `STRATA_BUILD_JOBS` overrides it:
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml build --build-arg STRATA_BUILD_JOBS=4
+docker compose -f gfx906-patches/gfx906/docker-compose.yml build --build-arg STRATA_BUILD_JOBS=4
 ```
 
 The compiler emits hundreds of `-Wsign-compare` / `-Wunused-*` warnings per file, and the engines' own headers are what
@@ -188,7 +188,7 @@ or a full disk, not a source error, and fewer jobs or more memory for the Docker
 For the whole log, build the builder stage on its own and copy the file out:
 
 ```sh
-docker build -f m-schenker/gfx906/Dockerfile --target builder -t strata-builder .
+docker build -f gfx906-patches/gfx906/Dockerfile --target builder -t strata-builder .
 id=$(docker create strata-builder); docker cp "$id:/build/build.log" ./build.log; docker rm "$id"
 grep -n 'error:' build.log | head
 ```
@@ -196,7 +196,7 @@ grep -n 'error:' build.log | head
 Everything about this container that can be checked without Docker and without a GPU lives in one place:
 
 ```sh
-m-schenker/gfx906/verify-container-files.sh
+gfx906-patches/gfx906/verify-container-files.sh
 ```
 
 It compares the pinned llama.cpp commit across this folder and `strata/third_party/ggml/VERSION.txt`, runs the tree's
@@ -213,7 +213,7 @@ Put the GGUF files in `/mnt/models` on the host (mounted read-only at `/models`)
 The pack is written once per model, and the entrypoint runs the packer the model needs:
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata pack
+docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack
 ```
 
 ### A Qwen model
@@ -226,7 +226,7 @@ weights, tokenizer, conversion report. It always passes `--compat-bf16`, which t
 The optional MTP draft layer (about 6 GB of download) is the one extra step:
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata mtp
+docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata mtp
 ```
 
 ### A DeepSeek model
@@ -278,8 +278,8 @@ attempts instead of looping.
 ## Run
 
 ```sh
-docker compose -f m-schenker/gfx906/docker-compose.yml up -d
-docker compose -f m-schenker/gfx906/docker-compose.yml logs -f
+docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
+docker compose -f gfx906-patches/gfx906/docker-compose.yml logs -f
 ```
 
 README.md has the start-up steps; this section is what happens inside them, and the host settings around them.
@@ -328,10 +328,10 @@ render GID is not 109 would start and then fail inside HIP with a bare `permissi
 ```sh
 # 1. the host's number, which needs no lookup (recommended when the GIDs differ)
 RENDER_GROUP=$(getent group render | cut -d: -f3) \
-  docker compose -f m-schenker/gfx906/docker-compose.yml up -d
+  docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
 
 # 2. some boards keep the render nodes in video
-RENDER_GROUP=video docker compose -f m-schenker/gfx906/docker-compose.yml up -d
+RENDER_GROUP=video docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
 ```
 
 The entrypoint checks this before starting the engine: if it is not in the group of `/dev/kfd` or a render node, it
@@ -343,7 +343,7 @@ prints one `[!]` block naming each node, its GID and the number to add:
     /dev/dri/renderD128 is group 105 (render)
     HIP opens these nodes, so it would fail with 'permission denied'.
     Add the number to the compose file's groups:
-      RENDER_GROUP=105 docker compose -f m-schenker/gfx906/docker-compose.yml up -d
+      RENDER_GROUP=105 docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
 ```
 
 `/dev/dri/card0` is deliberately not checked: it is the modesetting node, in a different group on many systems, and
@@ -357,7 +357,7 @@ of the card, so **no architecture name appears in that list**; the `[i] ROCm see
 (`rocminfo`). A card the binary has no code for is called out by `strata-device` itself with a `cannot run:` line.
 
 ```sh
-KEY=$(docker compose -f m-schenker/gfx906/docker-compose.yml exec -T strata cat /data/state/api-key)
+KEY=$(docker compose -f gfx906-patches/gfx906/docker-compose.yml exec -T strata cat /data/state/api-key)
 curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $KEY"
 curl -s http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"model":"strata","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":32}'
@@ -437,8 +437,8 @@ layout CPUs 0-15 are the *first* thread of all 16 cores, and the first 8 cores a
 shows which threads share a core; pass the range the other way when it differs:
 
 ```sh
-CPUSET=0-7,16-23 docker compose -f m-schenker/gfx906/docker-compose.yml up -d
-CPUSET=0-31      docker compose -f m-schenker/gfx906/docker-compose.yml up -d   # e.g. every thread on a 32-thread host
+CPUSET=0-7,16-23 docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
+CPUSET=0-31      docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d   # e.g. every thread on a 32-thread host
 ```
 
 #### If the daemon discards the cpuset

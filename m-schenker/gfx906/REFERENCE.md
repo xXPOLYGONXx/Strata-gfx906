@@ -220,7 +220,8 @@ docker compose -f m-schenker/gfx906/docker-compose.yml run --rm strata pack
 
 `pack` runs `tools/iq_pack.py` on the model's first shard and writes `/data/packs/default` (about 1.4 GB): index, dense
 weights, tokenizer, conversion report. It always passes `--compat-bf16`, which the GSQ-RCO and Unsloth packs need (see
-[docs/UNSLOTH_Q4.md](../../docs/UNSLOTH_Q4.md) and [docs/ORCA.md](../../docs/ORCA.md)). `NO_COMPAT_BF16=1` leaves it out.
+[strata/docs/UNSLOTH_Q4.md](../../strata/docs/UNSLOTH_Q4.md) and
+[strata/docs/ORCA.md](../../strata/docs/ORCA.md)). `NO_COMPAT_BF16=1` leaves it out.
 
 The optional MTP draft layer (about 6 GB of download) is the one extra step:
 

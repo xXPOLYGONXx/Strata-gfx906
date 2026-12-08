@@ -1,6 +1,6 @@
 # Patches for the gfx906 container
 
-The image in `gfx906-patches/gfx906` is built from a clean copy of the Strata tree, the repository's `strata/` submodule.
+The image in `gfx906-patches` is built from a clean copy of the Strata tree, the repository's `strata/` submodule.
 Nothing in that tree is edited by hand, so an image can always be rebuilt against whatever release the submodule pins.
 Any change this container needs — or any local experiment someone wants to try — lives here as a patch file, and a new
 file lives in `added-source-files/`.
@@ -70,8 +70,8 @@ apply; they are off because upstream makes that behaviour opt-in, and this conta
 To use one, copy it into this folder and rebuild:
 
 ```sh
-cp gfx906-patches/gfx906/patches/optional/0007-qwen-gfx906-attn-query-swizzle-default.patch gfx906-patches/gfx906/patches/
-docker compose -f gfx906-patches/gfx906/docker-compose.yml build
+cp gfx906-patches/patches/optional/0007-qwen-gfx906-attn-query-swizzle-default.patch gfx906-patches/patches/
+docker compose -f gfx906-patches/docker-compose.yml build
 ```
 
 | Patch | Backend | What it does |
@@ -84,7 +84,7 @@ docker compose -f gfx906-patches/gfx906/docker-compose.yml build
 2. Write the diff with paths from the repository root, so `-p1` works:
 
    ```sh
-   git diff > gfx906-patches/gfx906/patches/0007-both-short-name.patch
+   git diff > gfx906-patches/patches/0007-both-short-name.patch
    ```
 
    One problem per patch, a file name that starts with the next number and the backend (`both-`, `ds41-`, `qwen-`), and a
@@ -92,8 +92,8 @@ docker compose -f gfx906-patches/gfx906/docker-compose.yml build
 3. Check that it applies to the current tree, and to a tree that already has it:
 
    ```sh
-   git apply --check gfx906-patches/gfx906/patches/0007-both-short-name.patch
-   gfx906-patches/gfx906/verify-container-files.sh
+   git apply --check gfx906-patches/patches/0007-both-short-name.patch
+   gfx906-patches/verify-container-files.sh
    ```
 
 4. Rebuild the image. The build prints `[patches] [both] 0007-both-short-name.patch: applied`.
@@ -111,7 +111,7 @@ cd strata
 git fetch --tags
 git checkout v0.2.16            # the release you want; it prints a detached-HEAD note, which is expected
 cd ..
-gfx906-patches/gfx906/verify-container-files.sh      # do the patches still apply to it?
+gfx906-patches/verify-container-files.sh      # do the patches still apply to it?
 git add strata
 git commit -m "[gfx906] strata v0.2.16"
 ```
@@ -120,8 +120,8 @@ A patch that no longer matches is the normal case on that move. `verify-containe
 set" section being the one that applies every patch to a clean copy of the tree; refresh it with
 
 ```sh
-cd strata && git apply ../gfx906-patches/gfx906/patches/0001-....patch   # fix the rejects by hand, then
-git diff > ../gfx906-patches/gfx906/patches/0001-....patch
+cd strata && git apply ../gfx906-patches/patches/0001-....patch   # fix the rejects by hand, then
+git diff > ../gfx906-patches/patches/0001-....patch
 ```
 
 and run the script again. If a file a patch changes has moved or gone upstream, the fix belongs in the patch (a new

@@ -299,11 +299,11 @@ def expert_profile(name: str) -> Path:
 def check_pack_qwen(pack: Path) -> None:
     if not pack.is_dir():
         fail(f"the model pack {pack} is not there. Make it once with:\n"
-             f"  docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack\n"
+             f"  docker compose -f gfx906-patches/docker-compose.yml run --rm strata pack\n"
              f"(it needs MODEL_GGUF or the model in /models, and reads the GGUF files without changing them)")
     if not (pack / "index.txt").is_file():
         fail(f"{pack} is not a Strata pack (no index.txt). Make it again with: "
-             f"docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack")
+             f"docker compose -f gfx906-patches/docker-compose.yml run --rm strata pack")
     if not (pack / "tokenizer").is_dir():
         fail(f"{pack}/tokenizer is missing; tools/iq_pack.py writes it. Make the pack again.")
 
@@ -405,12 +405,12 @@ def build_qwen(shard1: Path) -> dict:
 def check_pack_ds41(pack: Path) -> None:
     if not pack.is_dir():
         fail(f"the DeepSeek pack {pack} is not there. Make it once with:\n"
-             f"  docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack\n"
+             f"  docker compose -f gfx906-patches/docker-compose.yml run --rm strata pack\n"
              f"(it reads the GGUF files without changing them and writes a few MB of index files)")
     for need in ("ds4.txt", "tensors.txt"):
         if not (pack / need).is_file():
             fail(f"{pack} is not a Strata DeepSeek pack (no {need}). Make it again with: "
-                 f"docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack")
+                 f"docker compose -f gfx906-patches/docker-compose.yml run --rm strata pack")
     if not (pack / "tokenizer" / "vocab.json").is_file():
         fail(f"{pack}/tokenizer is missing: tools/dsv41/pack_gguf.py writes it. Make the pack again.")
 

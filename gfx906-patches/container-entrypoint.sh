@@ -233,7 +233,7 @@ check_device_groups() {
     set -- $gids
     if [ $# -eq 1 ]; then
         say "    Add the number to the compose file's groups:"
-        say "      RENDER_GROUP=$1 docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d"
+        say "      RENDER_GROUP=$1 docker compose -f gfx906-patches/docker-compose.yml up -d"
         say "    (a number in group_add is used as is; a name is looked up in this image's /etc/group)"
     else
         say "    Add each number to group_add in docker-compose.yml (RENDER_GROUP=$1 covers the first)."
@@ -328,7 +328,7 @@ cmd_pack() {
         fi
         "$PY" "$APP/tools/dsv41/pack_gguf.py" "$@"
         say "[i] pack done: $PACK"
-        say "[i] the engine's description of it: docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata info"
+        say "[i] the engine's description of it: docker compose -f gfx906-patches/docker-compose.yml run --rm strata info"
         return 0
     fi
     PACK=${PACK_DIR:-/data/packs/default}

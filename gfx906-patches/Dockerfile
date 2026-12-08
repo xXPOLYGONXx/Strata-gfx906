@@ -29,13 +29,13 @@
 #
 # The DeepSeek path needs one more switch, -DSTRATA_BUILD_DSV41=ON, and the engine's sources: upstream removed them
 # from the tree in v0.2.14 ("DeepSeek out" 1/7..7/7), so this container vendors v0.2.13's src/dsv41, tools/dsv41 and
-# its server (serve-ds41/) inside gfx906-patches/gfx906.  patch 0002 calls the vendored CMake block; the engine's gfx906
+# its server (serve-ds41/) inside gfx906-patches.  patch 0002 calls the vendored CMake block; the engine's gfx906
 # changes (no matrix-core kernels, the F32 ones instead) are baked into the vendored copy and listed in
 # added-source-files/src/dsv41/GFX906-CHANGES.md.  What runs on gfx906 is slower and identical rather than absent.
 #
-# Nothing in the source tree is edited: a change goes in gfx906-patches/gfx906/patches/*.patch (each one says at the top
-# which backend it belongs to: both, ds41 or qwen) and a new file in gfx906-patches/gfx906/added-source-files/.
-# apply-source-patches.sh puts both in place before CMake (see gfx906-patches/gfx906/patches/README.md), so the image can
+# Nothing in the source tree is edited: a change goes in gfx906-patches/patches/*.patch (each one says at the top
+# which backend it belongs to: both, ds41 or qwen) and a new file in gfx906-patches/added-source-files/.
+# apply-source-patches.sh puts both in place before CMake (see gfx906-patches/patches/README.md), so the image can
 # always be rebuilt against the current repository.
 #
 # Stages:
@@ -60,8 +60,8 @@
 #   STRATA_BUILD_JOBS   parallel compile jobs                              the builder's CPU count
 #   STRATA_CMAKE_ARGS   extra CMake flags, as one string (appended to the configure line)
 #
-#   docker build -f gfx906-patches/gfx906/Dockerfile -t strata-gfx906 .
-#   docker compose -f gfx906-patches/gfx906/docker-compose.yml build      (the two commands README.md gives)
+#   docker build -f gfx906-patches/Dockerfile -t strata-gfx906 .
+#   docker compose -f gfx906-patches/docker-compose.yml build      (the two commands README.md gives)
 
 ARG BASE_IMAGE=ubuntu:24.04
 
@@ -246,9 +246,9 @@ RUN set -eux; \
 WORKDIR /src
 COPY . /src
 
-# Local changes, carried as patches instead of edits (gfx906-patches/gfx906/patches/README.md).  The tree argument is the
+# Local changes, carried as patches instead of edits (gfx906-patches/patches/README.md).  The tree argument is the
 # upstream submodule; a build from another tree (a tarball, a newer tag) passes its own path.
-RUN sh /src/gfx906-patches/gfx906/apply-source-patches.sh /src/strata
+RUN sh /src/gfx906-patches/apply-source-patches.sh /src/strata
 
 # Two static checks that need no GPU: they assert the CMake wiring the gfx906 build depends on (#3172, #3271) and the
 # runtime guard's architecture matching.  If a future upstream change drops one, the build stops here, by name.
@@ -451,7 +451,7 @@ COPY strata/serve/ /opt/strata/serve/
 # switch, DSML tool calls, its picture tower).  Upstream removed them in v0.2.14; the entrypoint starts this package
 # for a DeepSeek model instead of /opt/strata/serve.  The modules are renamed to serve_ds41.* so both packages can be
 # imported from /opt/strata without touching this image's own serve/.
-COPY gfx906-patches/gfx906/serve-ds41/serve_ds41 /opt/strata/serve_ds41
+COPY gfx906-patches/serve-ds41/serve_ds41 /opt/strata/serve_ds41
 COPY strata/strata_control/ /opt/strata/strata_control/
 COPY strata/strata_cli/ /opt/strata/strata_cli/
 COPY strata/tools/ /opt/strata/tools/
@@ -470,9 +470,9 @@ COPY --from=builder /build/strata /opt/strata/engine/strata
 COPY --from=builder /build/strata-dsv41 /opt/strata/engine/strata-dsv41
 COPY --from=builder /build/strata-device /opt/strata/engine/strata-device
 
-COPY gfx906-patches/gfx906/container-entrypoint.sh /opt/strata/container-entrypoint.sh
-COPY gfx906-patches/gfx906/container-healthcheck.sh /opt/strata/container-healthcheck.sh
-COPY gfx906-patches/gfx906/generate-run-config.py /opt/strata/generate-run-config.py
+COPY gfx906-patches/container-entrypoint.sh /opt/strata/container-entrypoint.sh
+COPY gfx906-patches/container-healthcheck.sh /opt/strata/container-healthcheck.sh
+COPY gfx906-patches/generate-run-config.py /opt/strata/generate-run-config.py
 # the scripts are run from here, and the repository's own line endings may be CRLF on a Windows checkout
 RUN set -eux; \
     for f in /opt/strata/container-entrypoint.sh /opt/strata/container-healthcheck.sh; do \

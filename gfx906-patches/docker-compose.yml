@@ -1,6 +1,6 @@
 # Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - one container, one model, both engines.
 #
-# The image is built from this repository (gfx906-patches/gfx906/Dockerfile) and carries Strata's two engines:
+# The image is built from this repository (gfx906-patches/Dockerfile) and carries Strata's two engines:
 #
 #   strata        the Qwen path        - a Qwen GGUF, packed by tools/iq_pack.py
 #   strata-dsv41  the DeepSeek path    - a DeepSeek-V4.1 GGUF, packed by tools/dsv41/pack_gguf.py
@@ -23,9 +23,9 @@
 # The host folder in STRATA_MODEL_DIR is mounted read-only at /models (the default is ~/.strata/models; .env.example
 # suggests /mnt/models, where many machines keep their GGUFs): the GGUF files are read, never changed.
 #
-#   docker compose -f gfx906-patches/gfx906/docker-compose.yml build
-#   docker compose -f gfx906-patches/gfx906/docker-compose.yml run --rm strata pack
-#   docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
+#   docker compose -f gfx906-patches/docker-compose.yml build
+#   docker compose -f gfx906-patches/docker-compose.yml run --rm strata pack
+#   docker compose -f gfx906-patches/docker-compose.yml up -d
 #
 # The host needs the amdgpu kernel driver (ROCm) and Docker with the device cgroup access below.
 #
@@ -33,7 +33,7 @@
 # setting: a rootless daemon cannot raise the invoking user's hard rlimit, so the memlock ulimit below is the one key
 # it refuses.  Pass the limit the user already has, in bytes (`ulimit -Hl` prints KiB, multiply by 1024):
 #
-#   MEMLOCK=8388608 docker compose -f gfx906-patches/gfx906/docker-compose.yml up -d
+#   MEMLOCK=8388608 docker compose -f gfx906-patches/docker-compose.yml up -d
 #
 # The device nodes are handed to the container as ordinary bind mounts there, so the nodes' modes and ACLs on the host
 # decide access for that user (usually crw-rw-rw- on /dev/kfd and /dev/dri/renderD*), not group_add: a numeric GID
@@ -45,8 +45,8 @@ name: strata-gfx906
 services:
   strata:
     build:
-      context: ../..
-      dockerfile: gfx906-patches/gfx906/Dockerfile
+      context: ..
+      dockerfile: gfx906-patches/Dockerfile
       args:
         # A plain base: ROCm is fetched from AMD's TheRock nightlies (a gfx906 tarball), not from a vendor image.
         BASE_IMAGE: ${BASE_IMAGE:-ubuntu:24.04}

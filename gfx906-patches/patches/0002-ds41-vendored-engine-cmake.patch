@@ -24,9 +24,9 @@
  # ---- HIP gfx906: every CUDA source of the tree (and the ggml-cuda MMQ sources) is compiled as HIP ----
  strata_hip_gfx906_sources()
  
-+# ---- gfx906-patches/gfx906: the vendored DeepSeek-V4.1 engine (strata-dsv41) ----
++# ---- gfx906-patches: the vendored DeepSeek-V4.1 engine (strata-dsv41) ----
 +# Upstream removed this engine in v0.2.14.  The sources and this module are shipped by the container
-+# (gfx906-patches/gfx906/added-source-files); apply-source-patches.sh installs them before CMake runs.
++# (gfx906-patches/added-source-files); apply-source-patches.sh installs them before CMake runs.
 +if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_dsv41.cmake)
 +  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_dsv41.cmake)
 +  strata_dsv41_engine()
@@ -41,7 +41,7 @@
      foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
        set(${_f} ON CACHE BOOL "" FORCE)
      endforeach()
-+    # gfx906-patches/gfx906: the vendored DeepSeek engine builds ggml-cpu with BMI2 OFF, as upstream's own dsv41 block
++    # gfx906-patches: the vendored DeepSeek engine builds ggml-cpu with BMI2 OFF, as upstream's own dsv41 block
 +    # did: ggml's IQ1_S / IQ1_M dots use _pdep_u64, and AMD Zen 1/2 run PDEP in microcode (1.8 GB/s against 32 GB/s
 +    # on an EPYC 7452; the results are bit-identical either way).
 +    if(STRATA_BUILD_DSV41)

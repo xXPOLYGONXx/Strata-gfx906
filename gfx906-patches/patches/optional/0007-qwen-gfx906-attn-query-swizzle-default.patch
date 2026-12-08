@@ -1,9 +1,9 @@
 # backend: qwen (the Qwen engine `strata` only: the QSA attention it switches on by default is the Qwen path)
-# OPTIONAL, not applied by the image: this file sits in gfx906-patches/gfx906/patches/optional/, and apply-source-patches.sh only takes
-# gfx906-patches/gfx906/patches/*.patch.  To try it, copy it one folder up first:
+# OPTIONAL, not applied by the image: this file sits in gfx906-patches/patches/optional/, and apply-source-patches.sh only takes
+# gfx906-patches/patches/*.patch.  To try it, copy it one folder up first:
 #
-#   cp gfx906-patches/gfx906/patches/optional/0007-qwen-gfx906-attn-query-swizzle-default.patch gfx906-patches/gfx906/patches/
-#   docker compose -f gfx906-patches/gfx906/docker-compose.yml build
+#   cp gfx906-patches/patches/optional/0007-qwen-gfx906-attn-query-swizzle-default.patch gfx906-patches/patches/
+#   docker compose -f gfx906-patches/docker-compose.yml build
 #
 # What it changes: STRATA_GFX906_ATTN_QUERY_SWIZZLE becomes ON unless it is set to "0", "false" or empty.  The engine
 # keeps its own guard (the switch applies only on a gfx906 device with a 64-lane wavefront), and the measurement behind

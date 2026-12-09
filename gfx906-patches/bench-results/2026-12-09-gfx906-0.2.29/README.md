@@ -181,50 +181,46 @@ GEMMs. Comparing a Q8_0 run on four MI60s with an IQ4 run on a Strix Halo is not
 MI60 side the measured lever is **fewer, larger kernel launches** (~17 ms of the ~25 ms per-token budget is launch and
 sync), then a smaller quant — not a clock setting.
 
-## What is missing for gfx906 to use its hardware (against a Strix Halo running the same model)
+## CORRECTION: the fused routed-expert kernel already exists, and it is already at 76% of bandwidth peak
 
-The comparison that prompted this: Qwen4-35B-A3B **Q8_0 with MTP** on a Strix Halo, >100 tok/s decode and ~3000 tok/s
-prefill, on the gufo-derived kernels. Against 57-62 tok/s decode and 234 tok/s prefill here. The arithmetic says the
-gap is software, not silicon:
+An earlier version of this page claimed gfx906 issues ~960-1440 expert launches per token where a Strix Halo issues
+~2 per layer, and that decode was therefore launch-bound (~17 ms of a ~25 ms token). **That was wrong.** It multiplied
+a real microbenchmark (11.8 us per dependent launch) by a launch count inferred from arithmetic (layers x top-k x 3)
+that was never checked against the code. Reading the code and then measuring it:
 
-| | 4 x MI60 here | Strix Halo |
-| --- | --- | --- |
-| HBM read, measured | **772 GB/s per card** | ~256 GB/s unified |
-| Bytes per token, Qwen4 Q8_0 | 3 x 2048 x 512 x 8 experts x 40 layers = **1.01 GB** | the same |
-| Bandwidth ceiling, one card | **~764 tok/s** | ~254 tok/s |
-| Measured decode | 57-62 tok/s (**~8%** of one card's ceiling) | >100 tok/s with MTP |
+- `native_expert_grouped` (`include/strata/kernels/iq_kernels.hpp`) already takes **all** top-k experts in one call:
+  `grp_ptr[g]`, `grp_start[g]`, `grid_groups` groups running side by side in a single launch.
+- `session_capture` (`src/core/session.cpp`) already captures **two graphs per layer**, split at the router, with a
+  doorbell so the host pool works while the GPU runs.
 
-So the MI60 box has three times the bandwidth per card and four cards, and is running at a twelfth of what one card
-could do. What is actually missing, in the order the measurements put it:
+`native_expert_bench` on this card, real Q8_0 rows of Flash-Next, 10 experts, bitwise comparison of the CUDA layout
+(mode 0) against the gfx906 default (mode -1 = 7):
 
-1. **Fewer, larger launches.** ~960 expert GEMMs per token for Qwen4 (40 x 8 x 3), ~1440 for Flash-Next, at a measured
-   **11.8 us** per dependent launch+sync: ~11-17 ms of a ~17-25 ms token. Fusing/batching the top-k expert products and
-   capturing the whole decode step in a graph is the single biggest lever, and it is pure software.
-2. **MTP.** The laptop's number includes speculation; every run on this page except the last did not. The drafter is
-   `blk.40` **inside the published file** (Q4_K, 0.49 GB) — `terminal/tools/qwen4_mtp_rt.py --gguf <shard1> --out
-   <dir> --experts native` plus `terminal/data/draft_vocab.bin` beside it, then `--mtp <dir> --spec 3`. Packed here
-   (881 MB). **Measured**, on 2 cards with `--expert-cache 6000` (an explicit cache avoids the start-up stall the
-   `auto` path hits on this host): the drafter loads in 892 MiB of VRAM, and decode reached **73.6 tok/s with 9 of 13
-   drafts accepted**, against 57-62 tok/s without it. A ~20% gain, not the laptop's — because the launch tax is paid
-   per verify round, so speculation amortises it only partly. The run then degraded like the others (2.5 tok/s, then
-   the server's watchdog restarted the engine), so treat 73.6 as a peak, not a steady state.
-3. **A fused routed-expert kernel for wave64 — the actual structural gap.**
-   `engine/third_party/gufo/NOTICE.md` names the kernels Strata adapts from gufo: `src/prefill/moe_f16_kq.cu`,
-   `moe_f16_common.cuh`, and `moe_p1a.cu` behind `STRATA_PF_P1A`. Reading `moe_p1a.cu`: it is guarded to
-   `__gfx1100__ / 1101 / 1102 / 1103 / 1150 / 1151` and launches **one `pair_kernel` and one `down_kernel` per layer**
-   over a grid of `(kMoeFF/64, work_bound)` — the whole routed expert set of that layer in a single launch, on WMMA.
-   gfx906 has no WMMA and is not in that guard, so it takes the per-expert path instead: ~960-1440 launches per token
-   where the laptop takes ~2 per layer. **That is the difference between >100 tok/s and ~60**, and it is why MTP alone
-   only bought ~20% here.
+| tokens/group | mode 0 total | mode 7 total | gate/up bandwidth | verdict |
+| --- | --- | --- | --- | --- |
+| **1 (decode)** | **90.5 us** | **92.3 us** | **590 GB/s** | bitwise equal |
+| 2 | 154.7 us | 142.1 us | 326 GB/s | bitwise equal |
+| 4 | 291.9 us | 242.7 us | 171 GB/s | bitwise equal |
 
-   The Vega20 equivalent is a fused routed kernel using FP16 packed math (`v_pk_fma_f16`, twice the FP32 rate) tiled
-   for 64 lanes with DPP / DS-swizzle reductions, plus the same one-launch-per-layer shape. That is real kernel work,
-   not a switch — but it is the piece that would let these cards use the bandwidth they already have.
+So one layer's whole routed-expert step at one token is **~90 us**, and the gate/up phase runs at **590 GB/s — 76% of
+the 772 GB/s this card was measured to deliver**. Across 48 layers that is **~4.3 ms per token**, not 17 ms. The expert
+kernels are close to bandwidth-bound already, and the tuned wave64 layout is a win at 2-4 tokens (142 against 155 us,
+243 against 292 us) and a wash at one.
 
-What is **not** missing, each checked rather than assumed: the clocks and DPM (ramp to 1725/1000 MHz under load),
-the HBM (772 GB/s), the expert layouts (gfx906 defaults to mode 7 with W64/R2/LDS variants, and `Fmt<8>` gives Q8_0 a
-wave64 row-dot path, falling back to R2 where a format has no LDS kernel), the PCIe hand-offs (~10 KB each), and the
-card count.
+**There is no fused kernel to build here.** The branch `gfx906-fused-routed-experts` was opened for it and carries this
+correction instead.
+
+### What is still unexplained
+
+Measured decode was 36-41 tok/s, i.e. **24-28 ms per token**, of which the routed experts are ~4.3 ms. The other
+**~20 ms per token is not accounted for**, and this page will not guess at it a second time. The candidates, none of
+them measured yet: QSA attention (24 heads, indexer top-k 2048, key length 256), the GDN layers, the dense
+projections, KV streaming, the per-layer doorbell host round-trip, and the layer hand-off. Finding out wants a profile
+of one decode step, not another inference.
+
+What remains true from the earlier measurements: the HBM delivers 772 GB/s, the clocks ramp to maximum under load, and
+the bandwidth ceiling for Flash-Next Q8_0 is ~327 tok/s against 36-41 measured. The gap is real; its cause is not yet
+identified.
 
 ## What was not measured
 

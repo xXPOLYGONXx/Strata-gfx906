@@ -588,15 +588,24 @@ So the SMU message failures this host logs (`Failed to send message 0x10, respon
 table!`, three of the four cards) do **not** stop DPM, and forcing the performance level is not a remedy for anything
 measured here. `--set` below exists for the case where a card genuinely does not ramp.
 
-**Decode on this build is launch-bound, not bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token (top-10 of 512
-experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the measured
-36-41 tok/s is ~12% of it. Per token the engine issues ~1440 small expert GEMMs (1 x 2560 x 640), and
-`bench/launch-overhead.hip` measures a dependent small launch at **11.8 us** on this card: 1440 of them are **~17 ms**
-of the ~25 ms per-token budget. The memory traffic is ~3 ms of it. A layer hand-off is ~10 KB (~0.7 us at the probed
-14 GB/s), so the number of cards is not the lever either.
+**The routed experts are already fused, and already near bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token
+(top-10 of 512 experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the
+measured 36-41 tok/s is ~12% of it. But the expert step is not where that gap lives: `native_expert_grouped` already
+takes all top-k experts in one call, `session_capture` already captures two graphs per layer, and
+`native_expert_bench` on real Q8_0 rows measures one layer's whole routed-expert step at one token at **~90 us**, with
+the gate/up phase at **590 GB/s — 76% of this card's measured peak**. Across 48 layers that is **~4.3 ms per token**.
 
-The levers, in order: **fewer, larger launches** (fused/batched expert products, graph capture), then a smaller quant.
-Not the DPM level, not the memory clock.
+An earlier version of this page said decode was launch-bound (~1440 launches x 11.8 us = ~17 ms). That was an
+inference from arithmetic, never checked against the code, and it is withdrawn: the launch count was wrong by more
+than an order of magnitude. `bench/launch-overhead.hip`'s 11.8 us per dependent launch is a real number; multiplying
+it by an assumed count was not a measurement.
+
+**~20 ms of the ~25 ms per-token budget is therefore unaccounted for**, and the honest next step is a profile of one
+decode step, not another guess. Candidates, none measured: QSA attention (24 heads, indexer top-k 2048), the GDN
+layers, the dense projections, KV streaming, the per-layer doorbell host round-trip, the layer hand-off. A layer
+hand-off itself is ~10 KB (~0.7 us at the probed 14 GB/s), so the card count is not obviously the lever either.
+
+See bench-results/2026-12-09-gfx906-0.2.29 for the bench table and the correction.
 
 ```sh
 sudo gfx906-patches/gpu-performance-mode.sh --set            # force the highest DPM level (root-owned sysfs)

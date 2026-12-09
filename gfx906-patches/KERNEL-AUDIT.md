@@ -132,6 +132,30 @@ Time is exactly linear in T from 8 to 256, and the effective rate is the same 4.
 kernel is now **compute-bound at a flat 4.34 TFLOPS** — bandwidth (9 GB/s of weight traffic at T=256) is
 irrelevant there. That is the prefill wall, and it is 8.3x below the card's 36.2 TOPS dp4a ceiling.
 
+### Output equality, across paths, at every width
+
+The bench prints a hash of its outputs. Running the reference kernels (`STRATA_EXPERT_V2K=0`) and the new path
+on the same build and the same inputs:
+
+| T | reference | new path | hash (both) |
+| --- | --- | --- | --- |
+| 1 | 92.4 µs | 94.0 µs | `9320ae182f115dc2` |
+| 4 | 243.0 µs | 102.9 µs | `3a3b68fae438ec43` |
+| 8 | 471.0 µs | 186.9 µs | `c305a0fb84beeee3` |
+| 64 | 4189.2 µs | 1466.6 µs | `a4c663d9b4d56cf0` |
+| 256 | 17042.2 µs | 5907.4 µs | `c1da4a731d2495e0` |
+
+Identical hashes at every width — the new path is bitwise the reference kernels, not merely "close", including at
+prompt-chunk widths where the old kernel is 2.89x slower.  T=1 is neutral (94.0 vs 92.4 µs, within run noise; it
+is bandwidth-bound either way).
+
+### Knobs tried that did NOT help (so nobody repeats them)
+
+- `VDR_Q8_0` 2 -> 8 (one call covering a whole 32-value block): slower everywhere — T=8 222.8 vs 180.6 µs.
+- `RD=8` or `RG=8` (coarser row blocking): monotonically worse (T=8 up to 343 µs).
+- `LX=0` (no activation staging): much worse, T=8 322.5 vs 180.8 µs.
+- `__launch_bounds__(256, 2)` (2 WG/CU): identical, so occupancy is not the limiter.
+
 ### Why it stops at 4.34 TFLOPS, and the next kernel
 
 Per 32-value block per (row, token) the kernel issues 8 `dp4a` **plus** 8 two-byte-aligned weight loads

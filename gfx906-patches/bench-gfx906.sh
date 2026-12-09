@@ -99,6 +99,25 @@ if [ "$code" != "200" ]; then
 fi
 say "== ready after ${i}s; sending the request sequence (cap ${REQ_TIMEOUT}s each)"
 
+# Sample the clocks WHILE the requests run.  An idle reading proves nothing: DPM is supposed to sit low with no work
+# and ramp under load, so the question is what sclk/mclk do during decode, not what they do before it.
+CLKLOG=$DATA_DIR/clocks-during-run.tsv
+: > "$CLKLOG"
+(
+    while :; do
+        for d in /sys/class/drm/card[0-9]*; do
+            [ -f "$d/device/pp_dpm_sclk" ] || continue
+            [ "$(cat "$d/device/vendor" 2>/dev/null)" = "0x1002" ] || continue
+            printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$(basename "$d")" \
+                "$(cat "$d/device/gpu_busy_percent" 2>/dev/null || echo -1)" \
+                "$(grep '\*' "$d/device/pp_dpm_sclk" 2>/dev/null | tr -dc '0-9')" \
+                "$(grep '\*' "$d/device/pp_dpm_mclk" 2>/dev/null | tr -dc '0-9')" >> "$CLKLOG"
+        done
+        sleep 5
+    done
+) &
+SAMPLER=$!
+
 PORT="$PORT" KEYFILE="$KEYFILE" MODEL="$MODEL_NAME" REQ_TIMEOUT="$REQ_TIMEOUT" python3 - <<'PY'
 import json, os, time, urllib.request
 port, key = os.environ["PORT"], open(os.environ["KEYFILE"]).read().strip()
@@ -130,6 +149,18 @@ ask("Write a short paragraph about the number 42.", 512, "generate 512")
 ask("Explain in one sentence why the sky is blue.", 1024, "generate 1024")
 PY
 
+kill "$SAMPLER" 2>/dev/null || true
+wait "$SAMPLER" 2>/dev/null || true
+
+say ""
+say "== the clocks DURING the run (max seen per card, and the busy% at that moment)"
+awk -F'\t' '{ if ($4+0 > s[$2]) { s[$2]=$4+0; sb[$2]=$3 }
+              if ($5+0 > m[$2]) { m[$2]=$5+0; mb[$2]=$3 }
+              if ($3+0 > b[$2]) b[$2]=$3+0 }
+     END { for (c in s) printf "  %-7s max sclk %4d MHz (busy %s%%)  max mclk %4d MHz (busy %s%%)  peak busy %s%%\n",
+              c, s[c], sb[c], m[c], mb[c], b[c] }' "$CLKLOG" | sort >&2
+say "  (the full 5 s sample is $CLKLOG)"
+say "  a card whose mclk stays at its lowest level while busy is not ramping: that is the handicap to fix first."
 say ""
 say "== the cards, after the run"
 "$HERE/gpu-performance-mode.sh" >&2 || true

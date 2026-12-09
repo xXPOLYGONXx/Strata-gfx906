@@ -42,6 +42,7 @@ what the build is verified to do, what to do when a step fails — is in **[REFE
 | `patches/` | changes to existing sources, carried as patch files and never as edits — see [patches/README.md](patches/README.md) |
 | `patches/optional/` | reviewed patches that are **not** applied by default |
 | `gfx906-performance-notes.md` | what other gfx906 projects do for these cards, and which switches this container turns on |
+| `HANDOFF.md` | **start here if you are picking up the performance work**: what was measured, what was withdrawn, the real open problem, the artifacts on disk, and the tasks to create with pi's `todo` tool |
 | `REFERENCE.md` | the detail behind every step below |
 
 The Strata sources are not in this folder: they are the repository's **`strata/` git submodule**, pinned to an upstream

@@ -16,6 +16,7 @@ the port.
   python3 generate-run-config.py --print-model                      # the shard 1 `pack` hands to the packer
   python3 generate-run-config.py --print-family                      # "qwen" or "ds41": which packer, which config file
   python3 generate-run-config.py --print-config-path                 # the run config this model needs
+  python3 generate-run-config.py --print-shape                       # flash_next | q4_lite | unknown: the geometry it needs
 
 A missing piece is a message that names the command that makes it - nothing is guessed and nothing is downloaded.
 """
@@ -107,23 +108,24 @@ def env_ints(name: str) -> list[int]:
 
 
 # ---------------------------------------------------------------- the GGUF's architecture
-def gguf_architecture(path: Path) -> str:
-    """`general.architecture` from a GGUF header, or "" when it cannot be read.
+def gguf_meta(path: Path, keys: tuple[str, ...]) -> dict:
+    """The asked-for metadata keys from a GGUF header (strings and unsigned ints), or {} when it cannot be read.
 
     Only the metadata block is read: the magic, the version, the two counts, then the key/value pairs one at a time,
-    stopping at the first `general.architecture`.  A 500 GB shard is opened and left after a few KB.
+    stopping once every asked-for key has been seen.  A 500 GB shard is opened and left after a few KB.
     """
+    out: dict = {}
     try:
         with open(path, "rb") as f:
             if f.read(4) != b"GGUF":
-                return ""
+                return {}
             version = struct.unpack("<I", f.read(4))[0]
             if version == 1:
                 n_tensors, n_kv = struct.unpack("<II", f.read(8))
             elif 2 <= version <= 3:
                 n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
             else:
-                return ""
+                return {}
             del n_tensors
 
             def u64() -> int:
@@ -155,12 +157,43 @@ def gguf_architecture(path: Path) -> str:
             for _ in range(n_kv):
                 key = string()
                 vtype = u32()
-                if key == "general.architecture" and vtype == 8:
-                    return string()
+                if key in keys:
+                    if vtype == 8:
+                        out[key] = string()
+                    elif vtype in (4, 5, 6, 7):      # uint32, int32, uint64, int64: the counts and lengths
+                        fmt = {4: "<I", 5: "<i", 6: "<Q", 7: "<q"}[vtype]
+                        out[key] = struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+                    else:
+                        skip(vtype)
+                    if len(out) == len(keys):
+                        return out
+                    continue
                 skip(vtype)
-            return ""
+            return out
     except (OSError, struct.error, ValueError):
-        return ""
+        return out
+
+
+def gguf_architecture(path: Path) -> str:
+    """`general.architecture` from a GGUF header, or "" when it cannot be read."""
+    return str(gguf_meta(path, ("general.architecture",)).get("general.architecture", ""))
+
+
+# the shape the engine was compiled for (-DSTRATA_GEOMETRY): the GGUF's own counts say which one a model needs.
+# flash_next is the default build (48 layers, 512 experts, hidden 3072); q4_lite is Qwen4-35B-A3B (40, 256, 2048, ff 512).
+def gguf_shape(path: Path) -> str:
+    arch = gguf_architecture(path)
+    if not arch:
+        return "unknown"
+    m = gguf_meta(path, (f"{arch}.block_count", f"{arch}.expert_count",
+                         f"{arch}.embedding_length", f"{arch}.expert_feed_forward_length"))
+    layers, experts = m.get(f"{arch}.block_count"), m.get(f"{arch}.expert_count")
+    hidden, ff = m.get(f"{arch}.embedding_length"), m.get(f"{arch}.expert_feed_forward_length")
+    if arch == "qwen4exp" and (layers, experts, hidden, ff) == (40, 256, 2048, 512):
+        return "q4_lite"
+    if arch == "qwen4exp" and layers == 48 and experts == 512:
+        return "flash_next"
+    return "unknown"
 
 
 # ---------------------------------------------------------------- the model
@@ -499,6 +532,10 @@ def main(argv: list[str]) -> int:
             return 0
         elif a == "--print-family":
             print(family_of(pick_model()))
+            return 0
+        elif a == "--print-shape":
+            # which compiled geometry this model needs: flash_next (the default build) or q4_lite (Qwen4-35B-A3B)
+            print(gguf_shape(pick_model()))
             return 0
         elif a == "--print-config-path":
             print(config_path(family_of(pick_model())))

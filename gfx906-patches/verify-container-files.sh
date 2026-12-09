@@ -303,7 +303,7 @@ fi
 section "the run config, both engines"
 root="$TMP/cfg"
 mkdir -p "$root/app/engine" "$root/data/packs/default/tokenizer" "$root/data/packs/dsv41/tokenizer" "$root/app/data" \
-         "$root/models-ds" "$root/models-qw"
+         "$root/models-ds" "$root/models-qw" "$root/models-q4"
 printf '#!/bin/sh\n' > "$root/app/engine/strata";            chmod +x "$root/app/engine/strata"
 printf '#!/bin/sh\n' > "$root/app/engine/strata-dsv41";      chmod +x "$root/app/engine/strata-dsv41"
 printf 'x' > "$root/app/data/expert-profile.bin"
@@ -319,16 +319,24 @@ import struct, sys
 root = sys.argv[1]
 def s(x):
     b = x.encode(); return struct.pack('<Q', len(b)) + b
-def make(path, arch):
+def make(path, arch, counts=()):
     kvs = [('general.name', 8, s('x')),
            ('tokenizer.ggml.tokens', 9, struct.pack('<I', 8) + struct.pack('<Q', 2) + s('a') + s('bc')),
            ('general.architecture', 8, s(arch))]
+    kvs += [(k, 4, struct.pack('<I', v)) for k, v in counts]   # uint32: the shape's counts
     out = b'GGUF' + struct.pack('<I', 3) + struct.pack('<Q', 0) + struct.pack('<Q', len(kvs))
     for k, t, v in kvs:
         out += s(k) + struct.pack('<I', t) + v
     open(path, 'wb').write(out)
 make(root + '/models-ds/DeepSeek-V4.1-Flash-UD-Q2_K_XL-00001-of-00004.gguf', 'deepseek41')
-make(root + '/models-qw/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf', 'qwen4exp')
+make(root + '/models-qw/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf', 'qwen4exp',
+     (('qwen4exp.block_count', 48), ('qwen4exp.expert_count', 512),
+      ('qwen4exp.embedding_length', 3072), ('qwen4exp.expert_feed_forward_length', 1536)))
+# the q4_lite shape (Qwen4-35B-A3B): 40 layers, 256 experts, hidden 2048, ff 512 - the counts the entrypoint reads to
+# pick KV=fp16 and the gfx906 attention switches off for that model only
+make(root + '/models-q4/Qwen4-35B-A3B-Q8_0-trunk.gguf', 'qwen4exp',
+     (('qwen4exp.block_count', 40), ('qwen4exp.expert_count', 256),
+      ('qwen4exp.embedding_length', 2048), ('qwen4exp.expert_feed_forward_length', 512)))
 PY
 base="STRATA_APP=$root/app STRATA_ENGINE=$root/app/engine/strata STRATA_ENGINE_DS41=$root/app/engine/strata-dsv41 STRATA_DATA_DIR=$root/data LOG_DIR=$root/data/logs"
 
@@ -336,6 +344,15 @@ fam=$(env MODEL_DIR="$root/models-ds" $base "$PY" "$HERE/generate-run-config.py"
 [ "$fam" = "ds41" ] && ok "a DeepSeek GGUF is detected as ds41" || bad "the DeepSeek GGUF was detected as '$fam'"
 fam=$(env MODEL_DIR="$root/models-qw" $base "$PY" "$HERE/generate-run-config.py" --print-family 2>/dev/null || true)
 [ "$fam" = "qwen" ] && ok "a Qwen GGUF is detected as qwen" || bad "the Qwen GGUF was detected as '$fam'"
+
+# the shape, from the same header: it decides the q4_lite defaults (KV=fp16, the two attention switches off)
+sh=$(env MODEL_DIR="$root/models-qw" $base "$PY" "$HERE/generate-run-config.py" --print-shape 2>/dev/null || true)
+[ "$sh" = "flash_next" ] && ok "a 48x512 qwen4exp GGUF is the flash_next shape" || bad "the Flash-Next GGUF's shape is '$sh'"
+sh=$(env MODEL_DIR="$root/models-q4" $base "$PY" "$HERE/generate-run-config.py" --print-shape 2>/dev/null || true)
+[ "$sh" = "q4_lite" ] && ok "a 40x256 / 2048 / 512 qwen4exp GGUF is the q4_lite shape" || bad "the Qwen4 GGUF's shape is '$sh'"
+grep -q 'q4_lite' "$HERE/container-entrypoint.sh" && grep -q 'KV=fp16' "$HERE/container-entrypoint.sh" \
+    && ok "the entrypoint gives q4_lite KV=fp16 and leaves the Flash-Next defaults alone" \
+    || bad "the entrypoint has no q4_lite defaults"
 
 if env MODEL_DIR="$root/models-ds" PACK_DIR="$root/data/packs/dsv41" GPUS=0,1 CONTEXT=8192 $base \
         "$PY" "$HERE/generate-run-config.py" --out "$root/ds41.json" >"$TMP/ds41.log" 2>&1; then

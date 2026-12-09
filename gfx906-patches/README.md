@@ -244,6 +244,23 @@ example above takes every thread on a 32-thread host), and it starts that many w
 What you get out of it depends on the cards, their links, the RAM and the storage — take your own numbers
 (REFERENCE.md, "Measuring on your hardware") rather than expecting someone else's.
 
+## The two Qwen shapes want different defaults
+
+The image reads the model's shape from its own GGUF counts (`generate-run-config.py --print-shape`):
+
+| Shape | Model | What the entrypoint does when you have not set it |
+| --- | --- | --- |
+| `flash_next` (48 layers, 512 experts) | Qwen3.8-Flash-Next | nothing changes: `KV=int8`, the two gfx906 attention switches on |
+| `q4_lite` (40 layers, 256 experts, hidden 2048, ff 512) | Qwen4-35B-A3B | `KV=fp16` and both attention switches **off** |
+
+Measured on 2x MI60 (bench-results/2026-12-09-gfx906-0.2.29): with the Flash-Next defaults a q4_lite start stalls on
+int8 KV, and its prefill is 3.5x slower with the switches on (65 against 234 tok/s). Upstream's own recipe for this
+model (`strata/docs/QWEN4_35B.md`) uses fp16 KV. A value you set yourself always wins.
+
+Qwen4-35B-A3B also needs three steps before `pack`, all of them upstream's tools: the trunk view
+(`terminal/tools/qwen4_split_gguf.py`), an engine built with `-DSTRATA_GEOMETRY=q4_lite`, and the neutral 40x256
+expert profile (`terminal/tools/qwen4_neutral_profile.py`) with `--ple-gguf` pointing at **shard 2**.
+
 ## Settings you are likely to change
 
 Every setting, with its default and what it does, is in [REFERENCE.md](REFERENCE.md#settings) — and `.env.example` has

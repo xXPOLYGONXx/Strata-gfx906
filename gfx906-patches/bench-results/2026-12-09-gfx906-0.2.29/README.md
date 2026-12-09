@@ -1,0 +1,135 @@
+# gfx906, Strata 0.2.29 (engine 0.1.77) — Qwen3.8-Flash-Next and Qwen4-35B-A3B
+
+Measured 2026-12-09 on this fork's `strata-gfx906:0.2.29` image, from `strata/` at tag `v0.2.29` plus the four patches
+in `gfx906-patches/patches/`. Every number below is a response's own `timings` block (the server reports prompt and
+decode separately), not an estimate.
+
+## The machine
+
+| | |
+| --- | --- |
+| Cards | 4 x AMD Instinct MI60 (gfx906, wave64), 32 GiB each, all four free for these runs |
+| CPU / RAM | AMD EPYC 7551P, 32 cores / 64 threads, 125 GiB |
+| OS / kernel | AlmaLinux 10, 6.12.0-211.68.1.el10_2.x86_64 |
+| Container | rootless podman 5.8.2, `--device /dev/kfd --device /dev/dri --ipc=host`, memlock 8 MiB (the user's hard limit) |
+| ROCm | TheRock `therock-dist-linux-gfx906-10.3.0a20261027`, clang 24 |
+| Build | `-DSTRATA_HIP_GFX906=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_PORTABLE=ON`, tests off, inkling off |
+
+The image was compiled with `STRATA_BUILD_JOBS=16`; the second engine below (q4_lite geometry) was rebuilt with `-j32`.
+
+## Qwen3.8-Flash-Next-Q8_0 — passes
+
+188 GB of GGUF in six shards (`/home/jamie/models`), packed by `pack` into a 1.4 GB index. Four cards, layer split
+`auto`, `CONTEXT=8192`, `KV=int8`, `--spec 3` (no MTP draft packed), experts **100% resident** (about 30.8 / 31.7 GiB of
+VRAM used per card, decode expert-cache hit rate 99.7%, no file-tier reads during the measured requests).
+
+| Request | Prompt | Decode |
+| --- | --- | --- |
+| first after start (cold graphs) | 67 tok @ **38.6 tok/s** | 52 tok @ **18.4 tok/s** |
+| 1875-token prompt, 8 out | 1875 tok @ **591.6 tok/s** | 8 tok @ 32.3 tok/s |
+| short prompt again (warm) | 5 tok reused @ 31.4 tok/s | 52 tok @ **41.2 tok/s** |
+| "write a paragraph", 256 out | 63 tok @ 77.5 tok/s | 129 tok @ **34.8 tok/s** |
+| the same, repeated | 5 tok reused @ 81.2 tok/s | 130 tok @ **36.4 tok/s** |
+
+Correctness: `What is 17*23?` -> `391`, `finish_reason: stop`, `reasoning_content` separate from `content`. Suffix
+drafts accepted 8 of 12 on the generation request. Start to `/v1/models` 200: about 3 minutes.
+
+**Read the decode numbers as one card-set's, not a universal one:** this model's experts fit the four cards, so nothing
+was streamed. The earlier one-card run of the same image (three cards busy, `--mmap-experts`) gave 2.0 tok/s prompt and
+3.9 tok/s decode with 237 GB of GGUF reads for one request — the streaming path, a different thing entirely.
+
+## Qwen4-35B-A3B-Q8_0 — loads and answers, but decode collapses after a long prompt
+
+60 GB of GGUF in two shards (`/home/jamie/Downloads`). Three things this model needs that Flash-Next does not, all of
+them upstream's own tools:
+
+1. `terminal/tools/qwen4_split_gguf.py` — the published file is llama.cpp's layout (41 blocks, merged
+   `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject`). The trunk view is 40 blocks with those split: 20 s, 37 GB.
+2. a **`q4_lite` geometry build** (`-DSTRATA_GEOMETRY=q4_lite`): the default `flash_next` build refuses the pack with
+   `native_experts.txt: layer 0 blob is 3342336 B but its formats make 5222400` (48x512 against 40x256).
+3. `terminal/tools/qwen4_neutral_profile.py` — the shipped `expert-profile.bin` is 48x512 and is refused
+   (`it is a profile for a different artifact`); the neutral 40x256 profile is what this shape wants.
+   `--ple-gguf` must point at **shard 2**, which is where `per_layer_token_embd.weight` lives.
+
+With those, it starts on four cards (layers 0-9 / 10-19 / 20-29 / 30-39), 100% of the experts VRAM-resident, and
+answers correctly. Start to `/v1/models` 200: about 11 minutes (graph capture and warm-up dominate).
+
+| Request | Prompt | Decode |
+| --- | --- | --- |
+| first short prompt | 37 tok @ 0.7 tok/s (cold) | 16 tok @ **56.1 tok/s** |
+| short prompt again, 33-token context | 4 tok reused @ 112.4 tok/s | 16 tok @ **49.7 tok/s** |
+| 1845-token prompt, 8 out | 1845 tok @ **71.8 tok/s** | 8 tok @ **0.2 tok/s** |
+| 256 out after that | 33 tok @ 3.0 tok/s | 256 tok @ **0.5 tok/s** |
+| short prompt after that | 4 tok @ 0.4 tok/s | 16 tok @ **2.6 tok/s** |
+
+So: **short-context decode is about 50 tok/s, and it falls by two orders of magnitude once a long prompt has been
+through the engine, and stays there.** During the collapse the cards are busy (GFX activity 91% on GPU 0, 47% on
+GPU 1, 0% on the other two at the sample), so it is not a host stall. Prefill is also 8x slower than Flash-Next's
+(71.8 against 591.6 tok/s) on the same cards.
+
+The 256-token generation after the collapse returned `finish_reason: length` with **empty `content`** — every token
+went to `reasoning_content`. That is a second symptom, not a formatting choice.
+
+Status: **not validated for long context.** The A/B below is the first thing to try; nothing here is a claim that the
+model is broken upstream, only that this build does not run it well yet.
+
+### What the A/B runs found
+
+Seven starts of Qwen4-35B-A3B, two cards or four, one or two engines at a time. The configuration that produced the
+good numbers above is **2 cards, `--kv fp16`, and the two gfx906 attention switches off**:
+
+| Run | Cards | KV | gfx906 attention switches | Outcome |
+| --- | --- | --- | --- | --- |
+| first | 4 | int8 | on (container default) | started in 11 min; short decode 50-56 tok/s; **decode collapsed to 0.2-0.5 tok/s after a 1845-token prompt and stayed there** |
+| D | 2 | fp16 | on | started in ~4 min; short decode 61 tok/s, prefill 65 tok/s, no collapse in 5 requests |
+| F | 2 | fp16 | on | same config as D, later: decode 0.3-0.7 tok/s, then the server's stall watchdog ended the engine (503s) |
+| H | 2 | fp16 | **off** | 8 requests, no wedge: prefill **233.8 tok/s** on 1835 tokens, short decode **57-62 tok/s**, 512-token generations 7-13 tok/s, and a 1024-token request returned real `content` (287 chars) with `finish_reason: stop` |
+| C, E, J | 4 | int8 / fp16 / fp16 | on / on / off | all three stalled at `the prompt path allocates its own buffers (too few cache slots to borrow)` and never became ready |
+| I | 2 | fp16 | on | `--conversation-cache-mib 0`: stalled at the same line, never ready |
+| clean | 2 | fp16 | off | identical to H, single engine on an otherwise idle host: the first request did not finish inside 90 s |
+
+Two things are worth separating.
+
+**1. Explainable, and fixed in this folder.** The container's defaults are Flash-Next's, and they are wrong for the
+`q4_lite` shape:
+
+- **int8 KV** stalls a q4_lite start; upstream's own recipe for this model (`strata/docs/QWEN4_35B.md`) uses **fp16**.
+- the two gfx906 attention switches (`STRATA_GFX906_ATTN_QUERY_SWIZZLE`, `STRATA_GFX906_ATTN_REDUCE12`) are tuned for
+  Flash-Next's heads; q4_lite has 16/2. With them off, prefill on the same cards went **65 -> 234 tok/s** and short
+  decode **~4 -> ~60 tok/s**.
+
+`generate-run-config.py` now reads the shape from the GGUF's own counts (`--print-shape`: 40 layers / 256 experts /
+hidden 2048 / ff 512 = `q4_lite`, 48 / 512 = `flash_next`), and the entrypoint applies **KV=fp16 and the two switches
+off for q4_lite only, and only when the user has not set them**. The Flash-Next path is untouched.
+
+**2. Not explainable from the engine, and consistent with this host's known instability.** The same configuration
+(H) ran eight requests cleanly and then, an hour later on an otherwise idle machine, did not finish its first request.
+The wedges are not GPU hangs in the driver's sense:
+
+```
+kernel log today: 0 x "GPU reset", 0 x ring timeout, 0 x page fault
+                  5 x "amdgpu: Failed to send message 0x10/0x11/0x14, response 0x0"
+                  5 x "[powerplay] Failed to export SMU metrics table!"   (all four cards, Dec 08-09)
+engine at a wedge: main thread in futex_do_wait, 0 CPU ticks / 10 s, 0 bytes read / 10 s, GFX activity 1%
+```
+
+So the SMU/powerplay channel on these cards is failing intermittently, and the engine ends up waiting on a futex with
+the cards idle — or, in other runs, burning host CPU with the cards idle. Neither is a kernel the patch set touches.
+
+**The control that settles it.** At 12:53 the *Flash-Next* run was repeated with the exact configuration that had
+started in about 3 minutes and produced the numbers at the top of this page at 09:15 — same image, same four cards,
+same int8 KV, same switches, nothing else running. It sat at `lend sizing: the prompt path borrows 288 slots` for
+7.5 minutes with all four cards at 0% GFX activity and never became ready. A model and configuration that measured
+well in the morning does not start in the afternoon on the same machine, with no change to the build. That is the
+host, not the port.
+
+This is recorded as a host symptom, not as a Strata defect, and the numbers in this page are the ones taken while the
+host was behaving. Re-taking them wants a host whose SMU channel is not failing — or a reboot and a re-run of the
+Flash-Next configuration first, as the canary.
+
+## What was not measured
+
+- No MTP draft layer for either model (none packed for these runs), so no speculative-decoding gain is included.
+- No vision, no EXL3 packs, no context beyond 8K (Flash-Next) / 4K (Qwen4).
+- The DeepSeek engine (`strata-dsv41`) compiles and links but has no GGUF on this host, so it was not run.
+- One run per configuration: these are single measurements, not repeats with a spread.

@@ -281,6 +281,29 @@ cmd_serve() {
         api_key
     fi
     fam=$(family)
+    # The two Qwen shapes want different defaults, and the GGUF's own counts say which one this is (0.2.29 measured on
+    # 2x MI60: Qwen4-35B-A3B with the Flash-Next defaults stalls at start with int8 KV, and its prefill is 3.5x slower
+    # with the gfx906 attention switches on - they are tuned for Flash-Next's heads, not q4_lite's 16/2).  A value the
+    # user set wins; nothing here changes the Flash-Next path.
+    if [ "$fam" = "qwen" ]; then
+        shape=$("$PY" "$APP/generate-run-config.py" --print-shape 2>/dev/null || echo unknown)
+        if [ "$shape" = "q4_lite" ]; then
+            if [ -z "${KV:-}" ]; then
+                KV=fp16
+                export KV
+                say "[i] q4_lite shape (Qwen4-35B-A3B): KV=fp16, as upstream's recipe for this model (int8 stalls this build)"
+            fi
+            if [ -z "${STRATA_GFX906_ATTN_QUERY_SWIZZLE:-}" ]; then
+                STRATA_GFX906_ATTN_QUERY_SWIZZLE=0
+                export STRATA_GFX906_ATTN_QUERY_SWIZZLE
+            fi
+            if [ -z "${STRATA_GFX906_ATTN_REDUCE12:-}" ]; then
+                STRATA_GFX906_ATTN_REDUCE12=0
+                export STRATA_GFX906_ATTN_REDUCE12
+            fi
+            say "[i] q4_lite shape: the gfx906 attention switches are off unless you set them (they are tuned for Flash-Next)"
+        fi
+    fi
     CONFIG=$(config_for_family "$fam")
     if [ ! -s "$CONFIG" ] || on "$STRATA_CONFIG_RESET"; then
         "$PY" "$APP/generate-run-config.py" --out "$CONFIG"

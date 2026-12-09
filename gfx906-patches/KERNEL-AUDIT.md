@@ -98,9 +98,26 @@ default in a gfx906 build (`STRATA_EXPERT_V2K=0` restores the old kernels). Meas
 | 4 | 242.6 µs | **129.1 µs** | **1.88x** |
 | 8 | 471.7 µs | **232.0 µs** | **2.03x** |
 
-`0 differing` at every width against the reference kernels, so the arithmetic is unchanged. Effective rate at
-T=8 rises 1.31 -> 2.26 TFLOPS — so roughly half of the ~28x gap to the 36.2 TOPS ceiling is still there, and a
-from-scratch kernel remains worth writing, but it now starts from 2.26 TFLOPS rather than 1.31.
+`0 differing` at every width against the reference kernels, so the arithmetic is unchanged.
+
+Three further knobs were then tuned on this card (all bitwise, all in the same patch):
+
+- **`STRATA_TSUM=1` on by default** (the transposed butterfly sums, `s26_tsum.cuh`): 1.20–1.24x at T=4..8.
+- **`RD = 2`** (down rows per block; gfx1201's choice was 4): a full RG x RD x TS sweep at T=1/4/8 showed
+  RD=2 ahead at every other setting.
+- **`RG = 4`** kept (2 and 8 were equal or worse).
+
+Cumulative, with no environment set at all:
+
+| tokens/group | original | now | speedup |
+| --- | --- | --- | --- |
+| 1 | 92.3 µs | 87.5 µs | 1.06x |
+| 4 | 242.6 µs | **100.0 µs** | **2.43x** |
+| 8 | 471.7 µs | **180.6 µs** | **2.61x** |
+
+Effective rate at T=8: **1.31 -> 4.34 TFLOPS** (12% of the 36.2 TOPS ceiling; bandwidth used 288 of 772 GB/s).
+So both rooflines still have room, and the next step is the weight staging (LDS) rather than more constants —
+but this is now a kernel that behaves sensibly at every window width instead of collapsing as 1/T.
 
 ## 6. The work, in order (with the files)
 

@@ -1,0 +1,61 @@
+# backend: both (engine/src/program/generate.cpp is the main engine's; the ds41 engine keeps its own start path)
+# 0007 - leave the prompt path's ring slots free when a split's expert caches would be exactly full.
+#
+# A stage cache sized to every profiled pair of its own layers leaves `--prefill`'s lend ring nothing to borrow
+# (the cache is the only source of the ring's slots on a native pack).  The prompt path then says
+# "the prompt path allocates its own buffers (too few cache slots to borrow)" and allocates them itself - and on
+# this host that start hangs: reproduced 4 times on 2 cards and 5 times on 4 cards (engine at ~1 core userspace,
+# every GPU idle, no progress for 10+ minutes).  With the ring's slots kept back, the 2-card start reached READY
+# in about 3 minutes (Qwen4-35B-A3B Q8_0, KV=fp16, the two gfx906 attention switches off, EXPERT_CACHE=6000,
+# PREFILL=1024, 40 layers over 2 cards).
+#
+# Two places, the same rule: CUDA0's own cache (the non-stage sizing) and each later stage's.  The ring's size is
+# Prefill::ring_slots_for(prefill_chunk) plus a small margin (8).  Nothing changes when the cache would not have
+# been full: a cache with room, a run without --prefill, and a single card are untouched - so the only runs this
+# alters are the ones that would otherwise sit at "every pair resident".
+#
+# Evidence level: the hang and its disappearance are observations on one host, not a controlled A/B (the same
+# configuration also stalled at start without this change, and a later baseline run stalled with it).  The
+# configuration change itself is deterministic: 5120 -> 4728 slots per stage on the run above, i.e. 392 slots
+# spare for a 1024-token chunk's ring.
+#
+# --- the patch -----------------------------------------------------------------------------------------------
+--- a2/engine/src/program/generate.cpp	2026-12-09 20:46:48.253000000 +0100
++++ b2/engine/src/program/generate.cpp	2026-12-09 20:24:26.000000000 +0100
+@@ -10289,9 +10289,15 @@
+                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
+         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
++        // gfx906, the same rule as the stages below: a cache that holds every profiled pair leaves the prompt path
++        // nothing to borrow, and the path's own buffers hang this host's start ("too few cache slots to borrow").
++        // Keep the ring's slots back when this cache would otherwise be exactly full; a cache with room is unchanged.
++        const size_t lend_keep = o.prefill_chunk <= 0 ? 0 : (size_t) strata::prefill::Prefill::ring_slots_for(o.prefill_chunk) + 8;
++        const size_t cap_slots = profile.size() > lend_keep ? profile.size() - lend_keep : profile.size();
+         for (const auto& pr : profile) {
+             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
+             if (used + b > cap) break;
++            if (sized_slots.size() >= cap_slots) break;
+             used += b;
+             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+         }
+@@ -10744,10 +10750,20 @@
+         }
+         std::vector<int64_t> sized;
+         int64_t used = 0;
++        // gfx906: A STAGE THAT HOLDS EVERY PAIR OF ITS LAYERS LEAVES THE PROMPT PATH NOTHING TO BORROW, and the
++        // path then allocates its own buffers - which on this host hangs the start (reproduced on 2 and 4 cards:
++        // "the prompt path allocates its own buffers (too few cache slots to borrow)").  Keep the ring's slots back
++        // from the full-residency configuration so the loan path is the one taken.  Only when the stage would
++        // otherwise be exactly full: a stage with room to spare is unchanged, and so is a single card.
++        const int64_t lend_keep = stages.empty() || o.prefill_chunk <= 0
++                                      ? 0
++                                      : strata::prefill::Prefill::ring_slots_for(o.prefill_chunk) + 8;
++        const int64_t cap_slots = st.profile.empty() ? 0 : (int64_t) st.profile.size() - lend_keep;
+         for (const auto& pr : st.profile) {
+             const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard)
+                                           : (int64_t) lay.max_blob;
+             if (used + b > room) break;
++            if (cap_slots > 0 && (int64_t) sized.size() >= cap_slots) break;
+             used += b;
+             sized.push_back((int64_t) nib::slot_bytes(pr.first));
+         }

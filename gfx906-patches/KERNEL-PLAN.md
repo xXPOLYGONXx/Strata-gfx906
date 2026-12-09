@@ -108,6 +108,13 @@ Decode at T=1 will not move much from a faster expert GEMM (75 µs of a 600 µs 
 **more tokens per weight byte** — MTP/suffix drafts — which is exactly what a T≥2 kernel makes cheap. That is
 the honest decode story: the kernel enables MTP, it does not replace it.
 
+## 4b. Start-up: the prompt path needs lendable slots (patch 0007)
+
+A split whose caches hold every profiled pair leaves `--prefill`'s lend ring nothing to borrow; the prompt path
+allocates its own buffers and that start hangs on this host (4 reproductions on 2 cards, 5 on 4). Patch 0007
+keeps `ring_slots_for(chunk) + 8` slots back; the 2-card Qwen4 start then reached READY in ~3 min and the
+spare slots are visible in the log (`5120 -> 4728 slots per stage`).
+
 ## 5. Risks
 
 - The T=1 path is at the bandwidth roof: keep the old kernel for T=1 and gate the new one by T, not by a

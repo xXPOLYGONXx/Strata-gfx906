@@ -172,6 +172,18 @@ one-shot, `--adapt-every 0` (deterministic placement), 16 tokens, same prompt: s
   (`198 262 3175 27896 283 5046 248045 763 220 16 15 15 17 21 19 11`). The serve fusion-set run also
   returned the sea and mountains paragraphs verbatim identical to baseline.
 
+## 7. Follow-up: the kernel audit (what a gfx906 kernel must do)
+
+The measurement above prices the *window*; a separate audit prices the *arithmetic*:
+`gfx906-patches/KERNEL-AUDIT.md`. Its two facts that matter for the Strix Halo comparison:
+
+- The newest fused int8 expert kernel (`native_w11_kernel`) is **compiled out on gfx906** (it is gated on
+  WMMA, which Vega 20 lacks), so prefill runs the older non-WMMA int8 kernels.
+- Those kernels run at **3.1% (T=1) / 3.6% (T=4)** of this card's measured dot ceiling (36.2 TOPS dp4a,
+  72.4 TOPS dot8, `bench/gfx906-dot-tops.hip`). At T=4 they take 3.5x longer for the same weight bytes -
+  neither bandwidth- nor dot-bound, but row-scaling in the grouped kernel. That is ~28x of headroom, and it
+  is the T>=2 regime (verify windows, prefill) - not the decode window this file measured.
+
 ## Not run / not claimed
 
 - `--gpu-only-full` / `--gpu-stages`: refused on a layer split (generate.cpp:5750).

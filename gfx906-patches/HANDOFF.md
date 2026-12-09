@@ -182,6 +182,22 @@ per layer over `dim3(kMoeFF/64, work_bound)`. gfx906 has no WMMA and is not in t
 
 ## 5. The real open problem, and the plan
 
+> **OUTCOME (2026-12-09, later the same day): THIS SECTION'S HYPOTHESIS IS REFUTED, AND THE PLAN IS SPENT.**
+> Measured on this host in the serve configuration (§7.1): the host round trip is **~1.7 ms of a ~31 ms
+> decode window (~5.5%)**; **~94.5% is GPU time inside the verify windows** (0.60–0.64 ms/layer against a
+> ~0.15 ms bandwidth ideal). The quote below was measured on `session_loop`/`--no-pool`, and that path does
+> not run here: a native pack + a layer split decodes through the **Verifier's** T-token window graphs, which
+> make **no per-layer driver calls** (only a `cudaStreamQuery` flush per ~2 ms of spinning). Two graph-level
+> levers were then taken to the production path: the staged hyper-connection read (a real 10.6 ms/window in a
+> serialized profile, hidden by production's side streams) and `STRATA_FUSE_WAIT=1` (a first run looked like
+> +3–6%, a FUSE_WAIT-alone repeat landed inside the baseline's spread). **Neither shipped.** Full numbers,
+> the confound that makes cross-run tok/s unreliable here, and read this before re-running anything:
+> `gfx906-patches/bench-results/2026-12-09-gfx906-roundtrip/README.md`.
+> Also learned the hard way: the §7.3 one-shot is not the serve path (it runs all 48 layers on CUDA0 over
+> P2P — no `set_stage`/`set_next`), `--no-pool` is refused by the native-pack spec loop, and the 94 GiB
+> page-locked complement can be replaced by `STRATA_RESIDENT_PIN=0` (pageable, ~35 s instead of a >25 min
+> stall caused by `numa_pin_free()` returning 0 when any NUMA node has 0 kB free).
+
 **~20 ms of the ~25 ms per-token budget is unaccounted for.** Routed experts are ~4.3 ms (§4.3). Measured decode is
 36–41 tok/s = 24–28 ms/token. Flash-Next Q8_0's bandwidth ceiling is ~327 tok/s (2.36 GB/token ÷ 772 GB/s), so the
 gap is real and large.

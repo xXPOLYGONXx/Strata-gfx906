@@ -3,7 +3,7 @@
 The image in `gfx906-patches` is built from a clean copy of the Strata tree, the repository's `strata/` submodule.
 Nothing in that tree is edited by hand, so an image can always be rebuilt against whatever release the submodule pins.
 Four patches carry this port onto 0.2.29 (engine 0.1.77); three of them came out of a real build, one gfx906 failure at a
-time.
+time. A fifth, measured decode default sits in `optional/` and is deliberately NOT applied (see below).
 Any change this container needs — or any local experiment someone wants to try — lives here as a patch file, and a new
 file lives in `added-source-files/`.
 
@@ -27,6 +27,7 @@ patches/optional/**              ignored
 | `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on, as upstream's own dsv41 block did. |
 | `0003-both-gfx906-hip-runtime-include.patch` | both | `-include cuda_runtime.h` for every HIP translation unit, which is what nvcc does for CUDA. Without it `engine/src/kernels/cuda/qsa.cu` stops in `kv_fp8.hpp` (`unknown type name '__forceinline__'`, then a `uint8_t` cascade): those headers are included before the .cu file's own runtime include. |
 | `0004-both-gfx906-hybrid-group-fallbacks.patch` | both | a gfx906 build takes the wave32 HIP fallbacks of the batched verify window instead of the NVIDIA-only group entry points (`kv_append_q8_groups`, `native_qsa_indexer_append_groups`, `gdn_step_norm_groups_deferred`, `gdn_deferred_flush` are defined under `#if !defined(__HIPCC__)` while their callers were not): the calls compiled and the link stopped on undefined symbols. Compile-only decision - wave64 correctness of those four is unmeasured. |
+| `0005-both-gfx906-fuse-wait-default.patch` | both | **NOT APPLIED** (lives in `optional/` as `0005-NOT-APPLIED-...`). gfx906 defaults `STRATA_FUSE_WAIT=1`: the verify window's plan-flag and CPU-rows-flag waits fold into the copy kernels after them (143-amdk), two fewer dependent graph nodes per doorbell layer; upstream defaults this on gfx12 only, and a gfx906 build compiles the CUDA branch of `fuse_wait_on()`, default off. Byte-identical output proven (residual taps), but the decode delta could not be reproduced: a first serve run measured +3-6% (32.7/34.7/35.6 vs 31.9/33.8 tok/s), and a FUSE_WAIT-alone run landed inside the baseline's own run-to-run spread (31.1/31.9/34.1), with the per-window stage sum worse (30.5 vs 23.1 ms). Cross-run tok/s on this engine is confounded by draft acceptance (the adaptive tier's placement changes accepted drafts, hence the window count), so no default change is justified by measurement. Numbers and method: `../bench-results/2026-12-09-gfx906-roundtrip/README.md`. |
 
 The gfx906 backend itself is part of the upstream tree (`strata/engine/CMakeLists.txt` builds the CUDA targets through
 `strata/engine/include/strata/platform/hip_compat/` when `-DSTRATA_HIP_GFX906=ON`, and `strata/docs/AMD_HIP.md`

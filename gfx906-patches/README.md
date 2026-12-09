@@ -34,6 +34,7 @@ what the build is verified to do, what to do when a step fails — is in **[REFE
 | `generate-run-config.py` | reads the model's GGUF, picks the engine and writes that engine's run config |
 | `container-healthcheck.sh` | the image health check: `GET /v1/models` with the API key |
 | `verify-container-files.sh` | checks everything in this folder that can be checked without Docker and without a GPU |
+| `gpu-performance-mode.sh` | reads (and with `sudo --set`, forces) the DPM performance level of every AMD card — the clocks are the first thing to check when decode is slow |
 | `added-source-files/` | new source files this container adds to the tree: the vendored DeepSeek engine (`src/dsv41`, `tools/dsv41`, its headers), its CMake module, and `include/strata/dsv41/hip_gfx906.h` |
 | `serve-ds41/` | the DeepSeek engine's server package: v0.2.13's `serve/`, renamed `serve_ds41` — 0.2.29's own server no longer carries the DeepSeek code paths |
 | `patches/` | changes to existing sources, carried as patch files and never as edits — see [patches/README.md](patches/README.md) |

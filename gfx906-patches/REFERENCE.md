@@ -573,6 +573,46 @@ build-tested only), the MTP draft layer (not packed for that run), context beyon
 the pack, `TP` across cards, `VISION=on` pictures, and EXL3 expert sets (their kernels assume a matrix-core card — see
 below).
 
+### The cards are not at their clocks
+
+Before blaming a kernel, read the clocks. On the MI60 host this fork was measured on, all four cards were at:
+
+```
+card1..4  level=auto  sclk=930 MHz (max 1725)  mclk=350 MHz (max 1000)
+```
+
+The HBM was at **a third of its clock**. Decode is memory-bound, so that is a ~2.8x handicap on token generation
+before any kernel is considered, and it presents as "the engine is slow" or "a laptop beats four MI60s". The level was
+`auto` with the BOOTUP_DEFAULT profile and the cards did not ramp under load; the same host's kernel log carries
+`amdgpu: Failed to send message 0x10, response 0x0` and `[powerplay] Failed to export SMU metrics table!`, i.e. the
+SMU channel the driver scales clocks through is failing.
+
+```sh
+gfx906-patches/gpu-performance-mode.sh              # read: level, current and max sclk/mclk, every AMD card
+sudo gfx906-patches/gpu-performance-mode.sh --set   # force the highest DPM level (writes root-owned sysfs)
+sudo gfx906-patches/gpu-performance-mode.sh --set --profile compute
+sudo gfx906-patches/gpu-performance-mode.sh --set auto   # back to the driver's scaling
+```
+
+`--set` writes `power_dpm_force_performance_level` (and optionally `pp_power_profile_mode`, COMPUTE is index 5 on
+Vega20). It is **not persistent**: a reboot or a driver reload returns `auto`. If it helps, make it permanent:
+
+```
+# /etc/udev/rules.d/99-amdgpu-performance.rules
+ACTION=="add", SUBSYSTEM=="pci", DRIVER=="amdgpu", ATTR{power_dpm_force_performance_level}="high"
+```
+
+If `mclk` stays at 350 MHz with the level on `high`, the SMU is not taking the request — that is a host/driver
+condition (kernel, firmware, or the card's own state), not something the engine or this container can change, and no
+amount of rebooting has helped on this host. Report it with the kernel log lines above.
+
+Two more things worth reading on a slow multi-card box, both cheap:
+
+- **PCIe width per card**: `cat /sys/class/drm/card*/device/current_link_width` — a narrow link caps expert streaming
+  and the layer hand-off. The engine prints its own probe (`PCIe probe: 14.2 GB/s`, `6.8 GB/s` on the host above).
+- **Which quant**: a Q8_0 MoE moves about twice the bytes per token of an IQ4 one. Comparing a Q8_0 run on MI60s with
+  an IQ4 run on a Strix Halo is not a comparison of the cards.
+
 ### Measuring on your hardware
 
 Speed is a property of the machine, the model and the quant, so the numbers that matter are the ones you take

@@ -127,6 +127,25 @@ This is recorded as a host symptom, not as a Strata defect, and the numbers in t
 host was behaving. Re-taking them wants a host whose SMU channel is not failing — or a reboot and a re-run of the
 Flash-Next configuration first, as the canary.
 
+## The clocks: every number on this page was taken at a third of the HBM clock
+
+Found after the runs, and it reframes all of them. All four cards, read from sysfs while idle and under load:
+
+```
+card1..4  level=auto  sclk=930 MHz (max 1725)  mclk=350 MHz (max 1000)   profile BOOTUP_DEFAULT
+```
+
+The memory clock never left its lowest DPM level. Decode is memory-bound, so the ~36-41 tok/s above were produced with
+roughly a third of the HBM bandwidth these cards have, and the 591 tok/s prefill with 54% of the core clock. That is
+the first thing to fix before comparing this host with any other machine — a Strix Halo at full clocks against four
+MI60s at 350 MHz HBM is not a comparison of the silicon.
+
+`gpu-performance-mode.sh` reads this and, with `sudo --set`, forces the highest DPM level (optionally the COMPUTE
+profile). It needs root; the sysfs files are root:root 0644. Whether the SMU accepts the request on this host is
+unknown — the same channel that fails to export its metrics table is the one that scales clocks, and rebooting has not
+helped here in the past. REFERENCE.md, "The cards are not at their clocks", has the commands, the udev rule to make it
+stick, and what to report if the clocks do not move.
+
 ## What was not measured
 
 - No MTP draft layer for either model (none packed for these runs), so no speculative-decoding gain is included.

@@ -277,7 +277,7 @@ else
 fi
 
 section "the scripts and the compose file"
-for f in container-entrypoint.sh container-healthcheck.sh apply-source-patches.sh build-image.sh verify-container-files.sh; do
+for f in container-entrypoint.sh container-healthcheck.sh apply-source-patches.sh build-image.sh verify-container-files.sh gpu-performance-mode.sh; do
     if sh -n "$HERE/$f" 2>"$TMP/sh.log"; then ok "$f parses"; else bad "$f does not parse"; cat "$TMP/sh.log"; fi
 done
 "$PY" -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$HERE/generate-run-config.py" && ok "generate-run-config.py parses" || bad "generate-run-config.py does not parse"

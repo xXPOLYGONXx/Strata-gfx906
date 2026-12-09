@@ -581,11 +581,14 @@ Before blaming a kernel, read the clocks. On the MI60 host this fork was measure
 card1..4  level=auto  sclk=930 MHz (max 1725)  mclk=350 MHz (max 1000)
 ```
 
-The HBM was at **a third of its clock**. Decode is memory-bound, so that is a ~2.8x handicap on token generation
-before any kernel is considered, and it presents as "the engine is slow" or "a laptop beats four MI60s". The level was
-`auto` with the BOOTUP_DEFAULT profile and the cards did not ramp under load; the same host's kernel log carries
-`amdgpu: Failed to send message 0x10, response 0x0` and `[powerplay] Failed to export SMU metrics table!`, i.e. the
-SMU channel the driver scales clocks through is failing.
+That is the **idle** reading, and idle is where DPM is supposed to sit — the question is what the clocks do *while
+decoding*. Decode is memory-bound, so a card that stays at 350 MHz HBM while busy carries a ~2.8x handicap on token
+generation before any kernel is considered, and it presents as "the engine is slow" or "a laptop beats four MI60s".
+`bench-gfx906.sh` samples sclk, mclk and busy% every 5 s during the request sequence and prints the maximum per card;
+that is the reading that answers it, and it needs no root. On this host the level was `auto` with the BOOTUP_DEFAULT
+profile, one start-up sample showed mclk briefly at 800 MHz (so DPM is not dead), and the kernel log carries
+`amdgpu: Failed to send message 0x10, response 0x0` and `[powerplay] Failed to export SMU metrics table!` on three of
+the four cards — the SMU channel the driver scales clocks and reads metrics through is failing there.
 
 ```sh
 gfx906-patches/gpu-performance-mode.sh              # read: level, current and max sclk/mclk, every AMD card

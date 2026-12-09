@@ -60,14 +60,11 @@ services:
         ROCM_TARBALL: ${ROCM_TARBALL:-}
         ROCM_TARBALL_URL: ${ROCM_TARBALL_URL:-}
         ROCM_TARBALL_SHA256: ${ROCM_TARBALL_SHA256:-}
-        # the llama.cpp commit pinned in strata/third_party/ggml/VERSION.txt (ggml for the CPU lane, gguf-py for the packers)
-        LLAMA_CPP_REF: ${LLAMA_CPP_REF:-3cf03257f219afbe7334045ff7c6a06ac68c627d}
-        LLAMA_CPP_REPO: ${LLAMA_CPP_REPO:-https://github.com/ggml-org/llama.cpp.git}
         # one binary for older CPUs (AVX2 floor), as the community MI50 build
         STRATA_PORTABLE: ${STRATA_PORTABLE:-ON}
         STRATA_BUILD_JOBS: ${STRATA_BUILD_JOBS:-}
         STRATA_CMAKE_ARGS: ${STRATA_CMAKE_ARGS:-}
-    image: ${STRATA_IMAGE:-strata-gfx906:0.2.15}
+    image: ${STRATA_IMAGE:-strata-gfx906:0.2.29}
     container_name: ${STRATA_CONTAINER_NAME:-strata-gfx906}
     # on-failure:3, not unless-stopped: a crash (the engine killed by the OOM killer, say) gets three restarts, and a
     # CONFIGURATION error (no model, several models, a model the pack does not match) stops after three instead of

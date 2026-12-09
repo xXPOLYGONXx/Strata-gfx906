@@ -340,13 +340,14 @@ def build_qwen(shard1: Path) -> dict:
     args += ["--expert-profile", str(expert_profile(name)), "--expert-cache", env_str("EXPERT_CACHE", "auto")]
     args += ["--prefill", env_str("PREFILL", "512")]
 
+    # --spec is the verify window, and the engine requires one of at least 2 for a native (IQ) pack - the pack this
+    # container writes - whether or not a draft layer is there (engine 0.1.77: "it needs --native SHARD1, --spec T
+    # (T >= 2) and --prefill CHUNK"; without it the start stops with exit code 2).  The draft layer only adds --mtp.
     if have_mtp:
         args += ["--mtp", str(mtp)]
-        spec = env_str("SPEC", "3")
-        if spec and spec != "0":
-            args += ["--spec", spec, "--spec-min-p", env_str("SPEC_MIN_P", "0.5")]
-    elif env_str("SPEC", "0") not in ("", "0"):
-        args += ["--spec", env_str("SPEC", "0"), "--spec-min-p", env_str("SPEC_MIN_P", "0.5")]
+    spec = env_str("SPEC", "3")
+    if spec and spec != "0":
+        args += ["--spec", spec, "--spec-min-p", env_str("SPEC_MIN_P", "0.5")]
 
     args += ["--max-context", env_str("CONTEXT", "32768")]
     args += ["--kv", env_str("KV", "int8")]

@@ -335,12 +335,10 @@ cmd_pack() {
     mkdir -p "$PACK"
     say "[i] Qwen pack: $SHARD into $PACK (about 1.4 GB; the GGUF files are read, never changed)"
     if on "${NO_COMPAT_BF16:-0}"; then
-        STRATA_GGUF_PY=${STRATA_GGUF_PY:-$APP/gguf-py} "$PY" "$APP/tools/iq_pack.py" \
-            --gguf "$SHARD" --out "$PACK"
+        "$PY" "$APP/tools/iq_pack.py" --gguf "$SHARD" --out "$PACK"
         say "[!] NO_COMPAT_BF16=1: the pack was written without --compat-bf16, and the engine may refuse it."
     else
-        STRATA_GGUF_PY=${STRATA_GGUF_PY:-$APP/gguf-py} "$PY" "$APP/tools/iq_pack.py" \
-            --gguf "$SHARD" --out "$PACK" --compat-bf16
+        "$PY" "$APP/tools/iq_pack.py" --gguf "$SHARD" --out "$PACK" --compat-bf16
     fi
     say "[i] pack done: $PACK"
     say "[i] the draft layer is optional: docker compose run --rm strata mtp"

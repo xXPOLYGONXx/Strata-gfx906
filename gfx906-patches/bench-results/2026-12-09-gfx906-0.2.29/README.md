@@ -203,12 +203,23 @@ could do. What is actually missing, in the order the measurements put it:
 2. **MTP.** The laptop's number includes speculation; every run on this page except the last did not. The drafter is
    `blk.40` **inside the published file** (Q4_K, 0.49 GB) — `terminal/tools/qwen4_mtp_rt.py --gguf <shard1> --out
    <dir> --experts native` plus `terminal/data/draft_vocab.bin` beside it, then `--mtp <dir> --spec 3`. Packed here
-   (881 MB); the run with it did not become ready on this host, so **no MTP gain is measured yet**.
-3. **A wave64 matrix path for prefill.** `engine/third_party/gufo/NOTICE.md` is explicit: the routed-expert F16 GEMMs
-   Strata adapts from gufo (`src/prefill/moe_f16_kq.cu`, `moe_f16_common.cuh`, `moe_p1a.cu` behind `STRATA_PF_P1A`) are
-   **gfx11 / gfx1151** kernels — WMMA. gfx906 has no WMMA and cannot run them. The equivalent on Vega20 is FP16 packed
-   math (`v_pk_fma_f16`, twice the FP32 rate) tiled for 64 lanes with DPP / DS-swizzle reductions. That is the ~3000
-   against ~234 tok/s prefill gap, and it is real kernel work, not a switch.
+   (881 MB). **Measured**, on 2 cards with `--expert-cache 6000` (an explicit cache avoids the start-up stall the
+   `auto` path hits on this host): the drafter loads in 892 MiB of VRAM, and decode reached **73.6 tok/s with 9 of 13
+   drafts accepted**, against 57-62 tok/s without it. A ~20% gain, not the laptop's — because the launch tax is paid
+   per verify round, so speculation amortises it only partly. The run then degraded like the others (2.5 tok/s, then
+   the server's watchdog restarted the engine), so treat 73.6 as a peak, not a steady state.
+3. **A fused routed-expert kernel for wave64 — the actual structural gap.**
+   `engine/third_party/gufo/NOTICE.md` names the kernels Strata adapts from gufo: `src/prefill/moe_f16_kq.cu`,
+   `moe_f16_common.cuh`, and `moe_p1a.cu` behind `STRATA_PF_P1A`. Reading `moe_p1a.cu`: it is guarded to
+   `__gfx1100__ / 1101 / 1102 / 1103 / 1150 / 1151` and launches **one `pair_kernel` and one `down_kernel` per layer**
+   over a grid of `(kMoeFF/64, work_bound)` — the whole routed expert set of that layer in a single launch, on WMMA.
+   gfx906 has no WMMA and is not in that guard, so it takes the per-expert path instead: ~960-1440 launches per token
+   where the laptop takes ~2 per layer. **That is the difference between >100 tok/s and ~60**, and it is why MTP alone
+   only bought ~20% here.
+
+   The Vega20 equivalent is a fused routed kernel using FP16 packed math (`v_pk_fma_f16`, twice the FP32 rate) tiled
+   for 64 lanes with DPP / DS-swizzle reductions, plus the same one-launch-per-layer shape. That is real kernel work,
+   not a switch — but it is the piece that would let these cards use the bandwidth they already have.
 
 What is **not** missing, each checked rather than assumed: the clocks and DPM (ramp to 1725/1000 MHz under load),
 the HBM (772 GB/s), the expert layouts (gfx906 defaults to mode 7 with W64/R2/LDS variants, and `Fmt<8>` gives Q8_0 a

@@ -181,6 +181,40 @@ GEMMs. Comparing a Q8_0 run on four MI60s with an IQ4 run on a Strix Halo is not
 MI60 side the measured lever is **fewer, larger kernel launches** (~17 ms of the ~25 ms per-token budget is launch and
 sync), then a smaller quant — not a clock setting.
 
+## What is missing for gfx906 to use its hardware (against a Strix Halo running the same model)
+
+The comparison that prompted this: Qwen4-35B-A3B **Q8_0 with MTP** on a Strix Halo, >100 tok/s decode and ~3000 tok/s
+prefill, on the gufo-derived kernels. Against 57-62 tok/s decode and 234 tok/s prefill here. The arithmetic says the
+gap is software, not silicon:
+
+| | 4 x MI60 here | Strix Halo |
+| --- | --- | --- |
+| HBM read, measured | **772 GB/s per card** | ~256 GB/s unified |
+| Bytes per token, Qwen4 Q8_0 | 3 x 2048 x 512 x 8 experts x 40 layers = **1.01 GB** | the same |
+| Bandwidth ceiling, one card | **~764 tok/s** | ~254 tok/s |
+| Measured decode | 57-62 tok/s (**~8%** of one card's ceiling) | >100 tok/s with MTP |
+
+So the MI60 box has three times the bandwidth per card and four cards, and is running at a twelfth of what one card
+could do. What is actually missing, in the order the measurements put it:
+
+1. **Fewer, larger launches.** ~960 expert GEMMs per token for Qwen4 (40 x 8 x 3), ~1440 for Flash-Next, at a measured
+   **11.8 us** per dependent launch+sync: ~11-17 ms of a ~17-25 ms token. Fusing/batching the top-k expert products and
+   capturing the whole decode step in a graph is the single biggest lever, and it is pure software.
+2. **MTP.** The laptop's number includes speculation; every run on this page except the last did not. The drafter is
+   `blk.40` **inside the published file** (Q4_K, 0.49 GB) — `terminal/tools/qwen4_mtp_rt.py --gguf <shard1> --out
+   <dir> --experts native` plus `terminal/data/draft_vocab.bin` beside it, then `--mtp <dir> --spec 3`. Packed here
+   (881 MB); the run with it did not become ready on this host, so **no MTP gain is measured yet**.
+3. **A wave64 matrix path for prefill.** `engine/third_party/gufo/NOTICE.md` is explicit: the routed-expert F16 GEMMs
+   Strata adapts from gufo (`src/prefill/moe_f16_kq.cu`, `moe_f16_common.cuh`, `moe_p1a.cu` behind `STRATA_PF_P1A`) are
+   **gfx11 / gfx1151** kernels — WMMA. gfx906 has no WMMA and cannot run them. The equivalent on Vega20 is FP16 packed
+   math (`v_pk_fma_f16`, twice the FP32 rate) tiled for 64 lanes with DPP / DS-swizzle reductions. That is the ~3000
+   against ~234 tok/s prefill gap, and it is real kernel work, not a switch.
+
+What is **not** missing, each checked rather than assumed: the clocks and DPM (ramp to 1725/1000 MHz under load),
+the HBM (772 GB/s), the expert layouts (gfx906 defaults to mode 7 with W64/R2/LDS variants, and `Fmt<8>` gives Q8_0 a
+wave64 row-dot path, falling back to R2 where a format has no LDS kernel), the PCIe hand-offs (~10 KB each), and the
+card count.
+
 ## What was not measured
 
 - No MTP draft layer for either model (none packed for these runs), so no speculative-decoding gain is included.

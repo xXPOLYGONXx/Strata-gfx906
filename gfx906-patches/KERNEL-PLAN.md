@@ -115,6 +115,22 @@ allocates its own buffers and that start hangs on this host (4 reproductions on 
 keeps `ring_slots_for(chunk) + 8` slots back; the 2-card Qwen4 start then reached READY in ~3 min and the
 spare slots are visible in the log (`5120 -> 4728 slots per stage`).
 
+## 4c. The start-up stall is the HOST, not this fork (measured, base image, zero patches)
+
+Before blaming the kernel work, the untouched image was started in the configuration that worked at the beginning
+of the session - `strata-gfx906:0.2.29` as built, no patch 0006/0007, Qwen3.8-Flash-Next-Q8_0, 4 cards,
+`CONTEXT=8192`, `SPEC=3`, `--resident-budget-96`/PREFILL defaults:
+
+- stuck at `strata serve: lend sizing: the prompt path borrows 288 slots ...` for 11+ minutes;
+- engine at **~7 cores of userspace CPU** (698 ticks in 10 s), every GPU at **0%**;
+- **zero** amdgpu errors, ring timeouts or resets in the kernel log for that window;
+- 19 engine threads sleeping, one spinning.
+
+That is the same signature this fork's runs show, and the same one `HANDOFF.md` §8 recorded before any of this
+work ("the engine burns host CPU with the cards idle"). So the instability is not introduced by patches 0006 /
+0007: it reproduces on the base image. The same base image also *succeeded* (ready in ~2.5 min) earlier in the
+session with the identical command, which is the intermittency the handoff describes.
+
 ## 5. Risks
 
 - The T=1 path is at the bandwidth roof: keep the old kernel for T=1 and gate the new one by T, not by a

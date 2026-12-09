@@ -180,6 +180,41 @@ Predicted effect, to be measured: expert GEMM 4.34 -> 10-15 TFLOPS at T>=8, i.e.
 prefill spends most of its time in (2-card Qwen4 prefill was 234 -> ~450-600 tok/s, and more on 4 cards with
 the experts resident).
 
+## 5b. END-TO-END RESULT (measured after a host reboot): flat, and why
+
+Qwen4-35B-A3B Q8_0, 2 and 3 cards, KV=fp16, the two gfx906 attention switches off, MTP draft,
+`PREFILL=512`, `--resident-budget-gib 70`, one engine binary, only `STRATA_EXPERT_V2K` differing:
+
+| cards | resident | arm | prefill | decode (short prompts) |
+| --- | --- | --- | --- | --- |
+| 2 | 92% | reference | 590.7 tok/s | 70.1 / 73.0 / 71.3 tok/s |
+| 2 | 92% | new kernels | 586.8 tok/s | 72.2 / 73.0 / 73.3 tok/s |
+| 3 | 99% | reference | 608.4 tok/s | 67.0 / 67.7 / 66.2 tok/s |
+| 3 | 99% | new kernels | 606.4 tok/s | 68.3 / 65.8 / 67.1 tok/s |
+
+**Prefill and decode are unchanged (within noise) despite the expert call being 2.4-2.9x faster in isolation.**
+That is not a contradiction, and the profile of the same runs says why:
+
+- With the experts resident, **prefill runs the prompt-path kernels** (`moe_fused_iq.cu`, the log line
+  "prompt kernels: every chunk runs 40 of 40 layers on the int8 kernels"), and **decode runs the resident hit
+  path** ("VRAM hits" in the verify profile). `native_expert_grouped` - the call this patch accelerates - is
+  the **non-resident / CPU-miss** path, which a 92-99% resident run barely takes (the same runs report
+  "0 blob reads from the file" during requests).
+- So the patch is real but sits on the path these configurations do not use. It should matter exactly where
+  the tier is small: 1 GPU + RAM (the low-residency configuration), and any run with a cache that does not
+  hold most pairs. That A/B is prepared but the start is a lottery on this host (see §5c).
+
+Two further facts from the same runs, both worth having:
+
+- **The configuration matters more than the kernel did.** The handoff's 2-card prefill of 233.8 tok/s was
+  with a complement too small for the lend region, so every prompt chunk re-read experts from the SSD
+  ("0 of their experts fit in RAM" warning). With `PREFILL=512` and `--resident-budget-gib 70` the same
+  2 cards read prompts at **590.7 tok/s** - 2.5x the handoff number, from configuration alone. 3 cards: 608.4.
+- **The 4-stage split does not start** (2 and 3 cards do): it hangs in the prompt-path init with 7
+  `strata-stage` threads asleep and one thread spinning, before the GEMM warm-up lines. Reproduced with
+  `STRATA_EXPERT_V2K=0`, with `--resident-budget-gib 0/30/70`, and on the **base image with zero patches**
+  before the reboot. Not this fork's kernel work; a real 4-card start bug to chase.
+
 ## 6. The work, in order (with the files)
 
 1. **Structure, not instructions, first.** Take `native_w11_kernel` (moe_fused_iq.cu) — fused gate/up pair,

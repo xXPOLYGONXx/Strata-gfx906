@@ -116,8 +116,45 @@ Cumulative, with no environment set at all:
 | 8 | 471.7 µs | **180.6 µs** | **2.61x** |
 
 Effective rate at T=8: **1.31 -> 4.34 TFLOPS** (12% of the 36.2 TOPS ceiling; bandwidth used 288 of 772 GB/s).
-So both rooflines still have room, and the next step is the weight staging (LDS) rather than more constants —
-but this is now a kernel that behaves sensibly at every window width instead of collapsing as 1/T.
+
+### The T sweep at prompt-chunk widths (the bench was widened past its 8-token cap for this)
+
+| tokens/group | old (V2K=0) | tuned (v2k) | speedup | effective |
+| --- | --- | --- | --- | --- |
+| 8 | 472.0 µs | 181.3 µs | 2.61x | 4.34 TFLOPS |
+| 16 | 947.1 µs | 345.5 µs | 2.74x | 4.34 |
+| 32 | 2033.6 µs | 696.3 µs | 2.92x | 4.34 |
+| 64 | 4200.2 µs | 1465.1 µs | 2.87x | 4.34 |
+| 128 | 8286.4 µs | 2916.7 µs | 2.84x | 4.34 |
+| 256 | 16943.9 µs | 5808.4 µs | **2.92x** | **4.34** |
+
+Time is exactly linear in T from 8 to 256, and the effective rate is the same 4.34 TFLOPS at every width. So the
+kernel is now **compute-bound at a flat 4.34 TFLOPS** — bandwidth (9 GB/s of weight traffic at T=256) is
+irrelevant there. That is the prefill wall, and it is 8.3x below the card's 36.2 TOPS dp4a ceiling.
+
+### Why it stops at 4.34 TFLOPS, and the next kernel
+
+Per 32-value block per (row, token) the kernel issues 8 `dp4a` **plus** 8 two-byte-aligned weight loads
+(`get_int_b2`: a Q8_0 block is 34 bytes, so its code bytes are never 16-byte aligned), 8 LDS reads of the
+activation words, one scale fma and the loop bookkeeping — roughly 5 instructions per dot. A single dependent
+`dp4a` chain alone reaches 9.7 TOPS on this card (measured, `bench/gfx906-dot-tops.hip`), so the dot itself is
+not the wall: the *surrounding* work is.
+
+The kernel that fixes it, in this order of leverage:
+
+1. **Stage a tile of weight rows in LDS, decoded and 32-byte aligned** (`w[j]` padded to 8 aligned dwords, one
+   scale float beside it) — this removes the `b2` unaligned loads entirely and lets each weight word serve
+   every token in the window (and every row the tile holds).
+2. **Reuse each activation word across 2+ output rows** (2 rows per lane), halving the LDS reads per dot.
+3. 2 rows x T tokens accumulators per lane (16 at T=8), 2 WG/CU.
+
+This is the design `i8_expert.cuh` already uses for the prompt path (tile of 64 weight rows, sub-block decoded
+once per tile into int8 in shared memory, dp4a), gated on 32..64 entries per expert — too wide for a verify
+window. The work is to add a narrow-entries tile for T=2..8 and Q8_0, not to invent a new structure.
+
+Predicted effect, to be measured: expert GEMM 4.34 -> 10-15 TFLOPS at T>=8, i.e. ~2-3x on the expert call that
+prefill spends most of its time in (2-card Qwen4 prefill was 234 -> ~450-600 tok/s, and more on 4 cards with
+the experts resident).
 
 ## 6. The work, in order (with the files)
 

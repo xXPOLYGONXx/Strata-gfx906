@@ -146,10 +146,26 @@ anything measured here. `gpu-performance-mode.sh` stays as a diagnostic, not as 
 measured 772 GB/s that is 3.06 ms, i.e. a **327 tok/s** ceiling if decode were bandwidth-bound. The measured 36-41 tok/s
 is about **12% of that**.
 
-So decode on this build is not waiting on HBM. Per token the engine issues **1440 tiny expert GEMMs** (1 x 2560 x 640)
-plus attention, and on a four-card layer split each token also crosses PCIe three times. At ~25 us per small launch
-that is ~36 ms — which is the 36-41 tok/s measured. The shape of the workload (many small kernels, wave64, no matrix
-cores, FP32 fallbacks in the gfx906 paths) and the per-token hand-off dominate, not the memory clock.
+So decode on this build is not waiting on HBM. Per token the engine issues **1440 small expert GEMMs** (1 x 2560 x 640)
+plus attention. Measured on this card with `bench/launch-overhead.hip`:
+
+```
+tiny launches, one sync per batch :   2.74 us/launch  ->   3.9 ms for 1440   (253 tok/s ceiling)
+tiny launches, sync after each    :  11.77 us/launch  ->  17.0 ms for 1440   ( 59 tok/s ceiling)
+```
+
+A dependent chain of small kernels costs **~11.8 us each in launch + sync**, so 1440 of them are **~17 ms** before any
+arithmetic. The measured 36-41 tok/s is 24-28 ms per token: **roughly two thirds of the decode budget is launch and
+synchronisation latency**, ~3 ms is the memory traffic, and the rest is the kernels themselves.
+
+The PCIe hand-off is *not* the problem, contrary to what an earlier draft of this page said: a layer hand-off carries
+the hidden state (2560 floats, ~10 KB), which is ~0.7 us at the 14 GB/s the engine probes, three times per token. Even
+with generous latency it is tens of microseconds against 17 ms of launches.
+
+The lever is therefore **fewer, larger launches** — fused/batched expert products and graph capture — not the memory
+clock, not the DPM level, and not the number of cards. (The probe's third case, a 1x2560x640 product done naively in
+one block, takes 992 us: that is a deliberately bad kernel showing how far a small GEMM can fall when it is not shaped
+for the card, and is **not** a number for the engine's own kernels.)
 
 That is also the honest answer to "a Strix Halo laptop runs circles around it":
 
@@ -157,12 +173,13 @@ That is also the honest answer to "a Strix Halo laptop runs circles around it":
 | --- | --- | --- |
 | Memory bandwidth | 772 GB/s per card, measured | ~256 GB/s unified |
 | Matrix cores | none (gfx906 is wave64, pre-CDNA) — FP32 fallbacks | WMMA on RDNA3.5 |
-| Devices per token | 4, with 3 PCIe hand-offs | 1, none |
+| Devices per token | 4 (hand-offs ~10 KB each, negligible) | 1 |
 | Typical quant | Q8_0 (1 byte/param) | IQ4/Q4 (~0.5 byte/param) |
 
-A laptop with a third of the bandwidth wins when it moves half the bytes per token, has matrix cores for the small
-GEMMs, and never leaves the device. Comparing a Q8_0 run on four MI60s with an IQ4 run on a Strix Halo is not a
-comparison of the silicon — and the lever on the MI60 side is a smaller quant and fewer hand-offs, not a clock setting.
+A laptop with a third of the bandwidth wins when it moves half the bytes per token and has matrix cores for the small
+GEMMs. Comparing a Q8_0 run on four MI60s with an IQ4 run on a Strix Halo is not a comparison of the silicon. On the
+MI60 side the measured lever is **fewer, larger kernel launches** (~17 ms of the ~25 ms per-token budget is launch and
+sync), then a smaller quant — not a clock setting.
 
 ## What was not measured
 

@@ -588,11 +588,15 @@ So the SMU message failures this host logs (`Failed to send message 0x10, respon
 table!`, three of the four cards) do **not** stop DPM, and forcing the performance level is not a remedy for anything
 measured here. `--set` below exists for the case where a card genuinely does not ramp.
 
-**Decode on this build is latency-bound, not bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token (top-10 of 512
+**Decode on this build is launch-bound, not bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token (top-10 of 512
 experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the measured
-36-41 tok/s is ~12% of it. Per token the engine issues ~1440 small expert GEMMs (1 x 2560 x 640) and, on a four-card
-split, three PCIe hand-offs. That is where the time goes — many small kernels on wave64 with no matrix cores, not the
-memory clock. A smaller quant and fewer cards per model are the levers.
+36-41 tok/s is ~12% of it. Per token the engine issues ~1440 small expert GEMMs (1 x 2560 x 640), and
+`bench/launch-overhead.hip` measures a dependent small launch at **11.8 us** on this card: 1440 of them are **~17 ms**
+of the ~25 ms per-token budget. The memory traffic is ~3 ms of it. A layer hand-off is ~10 KB (~0.7 us at the probed
+14 GB/s), so the number of cards is not the lever either.
+
+The levers, in order: **fewer, larger launches** (fused/batched expert products, graph capture), then a smaller quant.
+Not the DPM level, not the memory clock.
 
 ```sh
 sudo gfx906-patches/gpu-performance-mode.sh --set            # force the highest DPM level (root-owned sysfs)

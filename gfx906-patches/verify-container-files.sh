@@ -19,7 +19,7 @@ REPO=$(CDPATH= cd -- "$HERE/.." && pwd)
 SRC=${STRATA_TREE:-$REPO/strata}
 PY=${PYTHON:-python3}
 
-if [ ! -f "$SRC/CMakeLists.txt" ]; then
+if [ ! -f "$SRC/engine/CMakeLists.txt" ]; then
     printf '[X] no Strata source tree at %s\n' "$SRC" >&2
     printf '    the tree is the upstream submodule: git submodule update --init strata\n' >&2
     exit 1
@@ -34,36 +34,61 @@ bad()     { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 skip()    { printf '  skip  %s\n' "$*"; }
 section() { printf '\n== %s\n' "$*"; }
 
-section "the pinned llama.cpp"
-want=$(awk '{print $1; exit}' "$SRC/third_party/ggml/VERSION.txt")
-got=$(sed -n 's/^ARG LLAMA_CPP_REF=//p' "$HERE/Dockerfile" | head -1)
-[ "$want" = "$got" ] && ok "Dockerfile LLAMA_CPP_REF=$got matches strata/third_party/ggml/VERSION.txt" \
-    || bad "Dockerfile pins $got, strata/third_party/ggml/VERSION.txt says $want"
-got=$(sed -n 's/^ *LLAMA_CPP_REF: \${LLAMA_CPP_REF:-\(.*\)}$/\1/p' "$HERE/docker-compose.yml" | head -1)
-[ "$want" = "$got" ] && ok "docker-compose.yml default matches too" \
-    || bad "docker-compose.yml defaults to $got, strata/third_party/ggml/VERSION.txt says $want"
-
-section "the repository's own gfx906 checks"
-if [ -f "$SRC/tools/test_gfx906_build_files.py" ]; then
-    "$PY" "$SRC/tools/test_gfx906_build_files.py" >"$TMP/t1.log" 2>&1 \
-        && ok "tools/test_gfx906_build_files.py" || { bad "tools/test_gfx906_build_files.py"; tail -5 "$TMP/t1.log"; }
+section "ggml: vendored in the tree, nothing is fetched"
+# 0.2.26 vendored ggml: engine/third_party/strata-ggml is compiled as-is and engine/third_party/ggml/VERSION.txt records
+# the llama.cpp commit it came from.  The build must not clone or download anything, so no LLAMA_CPP_* argument may be
+# left in the Dockerfile or the compose file.
+[ -f "$SRC/engine/third_party/strata-ggml/ggml/CMakeLists.txt" ] \
+    && ok "engine/third_party/strata-ggml is in the tree" || bad "engine/third_party/strata-ggml is missing"
+pin=$(awk '{print $1; exit}' "$SRC/engine/third_party/ggml/VERSION.txt" 2>/dev/null)
+[ -n "$pin" ] && ok "the ggml pin is recorded (engine/third_party/ggml/VERSION.txt: $pin)" \
+    || bad "engine/third_party/ggml/VERSION.txt is missing"
+if grep -q 'LLAMA_CPP' "$HERE/Dockerfile" "$HERE/docker-compose.yml" 2>/dev/null; then
+    bad "the Dockerfile or the compose file still names LLAMA_CPP_* (the tree vendors ggml; nothing should be cloned)"
 else
-    bad "tools/test_gfx906_build_files.py is missing"
+    ok "no LLAMA_CPP_* argument is left in the Dockerfile or the compose file"
 fi
-if [ -f "$SRC/bench/test_gfx906_qsa_query_swizzle_guard.py" ]; then
-    if command -v c++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1; then
-        "$PY" "$SRC/bench/test_gfx906_qsa_query_swizzle_guard.py" >"$TMP/t2.log" 2>&1 \
-            && ok "bench/test_gfx906_qsa_query_swizzle_guard.py" \
-            || { bad "bench/test_gfx906_qsa_query_swizzle_guard.py"; tail -5 "$TMP/t2.log"; }
+if grep -q 'git clone\|git fetch' "$HERE/Dockerfile"; then
+    bad "the Dockerfile still clones something at build time"
+else
+    ok "the build clones nothing (the tree carries ggml and its GGUF reader)"
+fi
+
+section "the build context"
+# The context is this repository and the sources live at strata/engine and strata/terminal inside it.  An exclusion for
+# strata/engine (the old /engine/ line meant a build output; since 0.2.16 engine/ is the source tree) would ship an image
+# with no sources, and the patch step would be the first to notice.
+if [ -f "$REPO/.dockerignore" ]; then
+    if grep -qxE 'strata/engine/?|engine/?|/?engine/' "$REPO/.dockerignore"; then
+        bad ".dockerignore excludes strata/engine - that is the engine's source tree since 0.2.16"
     else
-        skip "bench/test_gfx906_qsa_query_swizzle_guard.py: no C++ compiler on this machine (the build has one)"
+        ok ".dockerignore keeps strata/engine (the source tree) in the context"
     fi
 else
-    bad "bench/test_gfx906_qsa_query_swizzle_guard.py is missing"
+    bad "no .dockerignore at the checkout root (the context would carry .git and any build output)"
+fi
+# the same question for the staging tar build-image.sh builds its context with
+if grep -q "exclude=\['\"]\?\./strata/engine'\?\"" "$HERE/build-image.sh" 2>/dev/null; then
+    bad "build-image.sh excludes ./strata/engine from the staged context"
+else
+    ok "build-image.sh does not exclude strata/engine"
 fi
 
+section "the tree's own gfx906 checks"
+# terminal/tools/ is where a source-distribution check lives, engine/bench/ where a compile probe does (0.2.16 moved
+# both; before that they were tools/ and bench/ at the top level).
+for f in terminal/tools/test_gfx906_build_files.py engine/bench/test_gfx906_qsa_query_swizzle_guard.py; do
+    if [ ! -f "$SRC/$f" ]; then bad "$f is missing"; continue; fi
+    if [ "_$f" != "_engine/bench/test_gfx906_qsa_query_swizzle_guard.py" ] \
+       || command -v c++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1; then
+        "$PY" "$SRC/$f" >"$TMP/check.log" 2>&1 && ok "$f" || { bad "$f"; tail -5 "$TMP/check.log"; }
+    else
+        skip "$f: no C++ compiler on this machine (the build has one)"
+    fi
+done
+
 section "the configure line and the targets"
-cmake_call=$(sed -n '/cmake -S \/src\/strata -B \/build/,/STRATA_CMAKE_ARGS}/p' "$HERE/Dockerfile")
+cmake_call=$(sed -n '/cmake -S \/src\/strata\/engine -B \/build/,/STRATA_CMAKE_ARGS}/p' "$HERE/Dockerfile")
 case "$cmake_call" in
     *-DSTRATA_HIP_GFX906=ON*) ok "carries -DSTRATA_HIP_GFX906=ON" ;;
     *) bad "the configure line does not carry -DSTRATA_HIP_GFX906=ON" ;;
@@ -119,26 +144,26 @@ section "the vendored DeepSeek engine"
 # Upstream removed src/dsv41 and its CMake in v0.2.14.  The container ships the last tree that had it (v0.2.13) under
 # added-source-files, plus a CMake module and one patch that calls it.  These checks are what a build needs before it
 # compiles anything: the sources, the module, the call, the tools and the server package.
-for f in src/dsv41/ds4_main.cpp src/dsv41/ds4_model.cu src/dsv41/vendor/exl3.cu \
-         src/dsv41/GFX906-CHANGES.md tools/dsv41/pack_gguf.py \
-         include/strata/dsv41/hip_extra.h cmake/strata_dsv41.cmake; do
+for f in engine/src/dsv41/ds4_main.cpp engine/src/dsv41/ds4_model.cu engine/src/dsv41/vendor/exl3.cu \
+         engine/src/dsv41/GFX906-CHANGES.md terminal/tools/dsv41/pack_gguf.py \
+         engine/include/strata/dsv41/hip_extra.h engine/cmake/strata_dsv41.cmake; do
     if [ -f "$HERE/added-source-files/$f" ]; then ok "added-source-files/$f"; else bad "added-source-files/$f is missing"; fi
 done
-grep -q 'macro(strata_dsv41_engine)' "$HERE/added-source-files/cmake/strata_dsv41.cmake" \
+grep -q 'macro(strata_dsv41_engine)' "$HERE/added-source-files/engine/cmake/strata_dsv41.cmake" \
     && ok "the CMake module defines strata_dsv41_engine()" || bad "the module does not define strata_dsv41_engine()"
 grep -q 'strata_dsv41_engine()' "$HERE"/patches/*.patch && grep -q 'cmake/strata_dsv41.cmake' "$HERE"/patches/*.patch \
     && ok "a patch calls the module from CMakeLists.txt" || bad "no patch calls the vendored module from CMakeLists.txt"
-grep -q 'STRATA_BUILD_DSV41' "$HERE/added-source-files/cmake/strata_dsv41.cmake" \
+grep -q 'STRATA_BUILD_DSV41' "$HERE/added-source-files/engine/cmake/strata_dsv41.cmake" \
     && ok "the module builds only with -DSTRATA_BUILD_DSV41=ON" || bad "the module does not honour STRATA_BUILD_DSV41"
-# the engine's gfx906 changes, file by file (see added-source-files/src/dsv41/GFX906-CHANGES.md)
+# the engine's gfx906 changes, file by file (see added-source-files/engine/src/dsv41/GFX906-CHANGES.md)
 for f in ds4_gguf.cu ds4_iq.cu ds4_numerics.cuh ds4_kernels.cu ds4_pcie.cuh vendor/exl3.cu; do
-    if grep -q 'STRATA_HIP_GFX906' "$HERE/added-source-files/src/dsv41/$f"; then
+    if grep -q 'STRATA_HIP_GFX906' "$HERE/added-source-files/engine/src/dsv41/$f"; then
         ok "$f carries its gfx906 guards"
     else
         bad "$f has no STRATA_HIP_GFX906 guard (the engine would compile its CUDA-only kernels)"
     fi
 done
-if grep -q 'Project Maya' "$HERE/added-source-files/src/dsv41/ds4_main.cpp"; then
+if grep -q 'Project Maya' "$HERE/added-source-files/engine/src/dsv41/ds4_main.cpp"; then
     ok "the vendored engine keeps its MIT / Project Maya header"
 else
     bad "the vendored engine lost its provenance header"
@@ -167,10 +192,10 @@ import sys
 
 repo = sys.argv[1]      # this repository (gfx906-patches/ and its added-source-files)
 src = sys.argv[2]       # the upstream Strata tree (the strata/ submodule)
-compat = os.path.join(src, "include/strata/platform/hip_compat")
+compat = os.path.join(src, "engine/include/strata/platform/hip_compat")
 headers = [os.path.join(compat, "strata_hip.h"), os.path.join(compat, "cublas_v2.h"),
-           os.path.join(repo, "gfx906-patches/added-source-files/include/strata/dsv41/hip_extra.h"),
-           os.path.join(repo, "gfx906-patches/added-source-files/include/strata/dsv41/hip_gfx906.h")]
+           os.path.join(repo, "gfx906-patches/added-source-files/engine/include/strata/dsv41/hip_extra.h"),
+           os.path.join(repo, "gfx906-patches/added-source-files/engine/include/strata/dsv41/hip_gfx906.h")]
 mapped = set()
 for h in headers:
     if not os.path.isfile(h):
@@ -225,7 +250,7 @@ else
     work="$TMP/tree"
     mkdir -p "$work"
     cp -a "$HERE" "$work/gfx906-patches"
-    for d in include src tools third_party cmake CMakeLists.txt bench; do
+    for d in engine terminal docs; do
         [ -e "$SRC/$d" ] && cp -a "$SRC/$d" "$work/$d"
     done
     if sh "$work/gfx906-patches/apply-source-patches.sh" "$work" >"$TMP/apply.log" 2>&1; then
@@ -238,17 +263,21 @@ else
     else
         bad "apply-source-patches.sh fails on a clean copy"; tail -12 "$TMP/apply.log"
     fi
-    if grep -q 'if(STRATA_BUILD_DSV41 AND NOT STRATA_HIP_GFX906)' "$work/CMakeLists.txt"; then
-        bad "the patches did not remove the upstream gate"
+    # the call has to land in the engine's CMakeLists.txt, after the gfx906 backend has made its targets
+    if grep -q 'strata_dsv41_engine()' "$work/engine/CMakeLists.txt" \
+       && [ "$(grep -n 'strata_hip_gfx906_sources()' "$work/engine/CMakeLists.txt" | head -1 | cut -d: -f1)" \
+            -lt "$(grep -n 'strata_dsv41_engine()' "$work/engine/CMakeLists.txt" | tail -1 | cut -d: -f1)" ]; then
+        ok "the patch calls the vendored engine from engine/CMakeLists.txt, after strata_hip_gfx906_sources()"
     else
-        ok "the patches remove the upstream gate"
+        bad "engine/CMakeLists.txt does not call strata_dsv41_engine() after strata_hip_gfx906_sources()"
     fi
-    grep -q -- '-DSTRATA_BUILD_DSV41=ON' "$HERE/Dockerfile" && [ -f "$work/include/strata/dsv41/hip_gfx906.h" ] \
-        && ok "the new dsv41 header lands in the tree" || bad "include/strata/dsv41/hip_gfx906.h was not installed"
+    grep -q -- '-DSTRATA_BUILD_DSV41=ON' "$HERE/Dockerfile" && [ -f "$work/engine/include/strata/dsv41/hip_gfx906.h" ] \
+        && ok "the new dsv41 header lands in the tree (engine/include/strata/dsv41/)" \
+        || bad "engine/include/strata/dsv41/hip_gfx906.h was not installed"
 fi
 
 section "the scripts and the compose file"
-for f in container-entrypoint.sh container-healthcheck.sh apply-source-patches.sh build-image.sh verify-container-files.sh; do
+for f in container-entrypoint.sh container-healthcheck.sh apply-source-patches.sh build-image.sh verify-container-files.sh gpu-performance-mode.sh bench-gfx906.sh bench-hbm.sh; do
     if sh -n "$HERE/$f" 2>"$TMP/sh.log"; then ok "$f parses"; else bad "$f does not parse"; cat "$TMP/sh.log"; fi
 done
 "$PY" -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$HERE/generate-run-config.py" && ok "generate-run-config.py parses" || bad "generate-run-config.py does not parse"
@@ -274,7 +303,7 @@ fi
 section "the run config, both engines"
 root="$TMP/cfg"
 mkdir -p "$root/app/engine" "$root/data/packs/default/tokenizer" "$root/data/packs/dsv41/tokenizer" "$root/app/data" \
-         "$root/models-ds" "$root/models-qw"
+         "$root/models-ds" "$root/models-qw" "$root/models-q4"
 printf '#!/bin/sh\n' > "$root/app/engine/strata";            chmod +x "$root/app/engine/strata"
 printf '#!/bin/sh\n' > "$root/app/engine/strata-dsv41";      chmod +x "$root/app/engine/strata-dsv41"
 printf 'x' > "$root/app/data/expert-profile.bin"
@@ -290,16 +319,24 @@ import struct, sys
 root = sys.argv[1]
 def s(x):
     b = x.encode(); return struct.pack('<Q', len(b)) + b
-def make(path, arch):
+def make(path, arch, counts=()):
     kvs = [('general.name', 8, s('x')),
            ('tokenizer.ggml.tokens', 9, struct.pack('<I', 8) + struct.pack('<Q', 2) + s('a') + s('bc')),
            ('general.architecture', 8, s(arch))]
+    kvs += [(k, 4, struct.pack('<I', v)) for k, v in counts]   # uint32: the shape's counts
     out = b'GGUF' + struct.pack('<I', 3) + struct.pack('<Q', 0) + struct.pack('<Q', len(kvs))
     for k, t, v in kvs:
         out += s(k) + struct.pack('<I', t) + v
     open(path, 'wb').write(out)
 make(root + '/models-ds/DeepSeek-V4.1-Flash-UD-Q2_K_XL-00001-of-00004.gguf', 'deepseek41')
-make(root + '/models-qw/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf', 'qwen4exp')
+make(root + '/models-qw/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf', 'qwen4exp',
+     (('qwen4exp.block_count', 48), ('qwen4exp.expert_count', 512),
+      ('qwen4exp.embedding_length', 3072), ('qwen4exp.expert_feed_forward_length', 1536)))
+# the q4_lite shape (Qwen4-35B-A3B): 40 layers, 256 experts, hidden 2048, ff 512 - the counts the entrypoint reads to
+# pick KV=fp16 and the gfx906 attention switches off for that model only
+make(root + '/models-q4/Qwen4-35B-A3B-Q8_0-trunk.gguf', 'qwen4exp',
+     (('qwen4exp.block_count', 40), ('qwen4exp.expert_count', 256),
+      ('qwen4exp.embedding_length', 2048), ('qwen4exp.expert_feed_forward_length', 512)))
 PY
 base="STRATA_APP=$root/app STRATA_ENGINE=$root/app/engine/strata STRATA_ENGINE_DS41=$root/app/engine/strata-dsv41 STRATA_DATA_DIR=$root/data LOG_DIR=$root/data/logs"
 
@@ -307,6 +344,15 @@ fam=$(env MODEL_DIR="$root/models-ds" $base "$PY" "$HERE/generate-run-config.py"
 [ "$fam" = "ds41" ] && ok "a DeepSeek GGUF is detected as ds41" || bad "the DeepSeek GGUF was detected as '$fam'"
 fam=$(env MODEL_DIR="$root/models-qw" $base "$PY" "$HERE/generate-run-config.py" --print-family 2>/dev/null || true)
 [ "$fam" = "qwen" ] && ok "a Qwen GGUF is detected as qwen" || bad "the Qwen GGUF was detected as '$fam'"
+
+# the shape, from the same header: it decides the q4_lite defaults (KV=fp16, the two attention switches off)
+sh=$(env MODEL_DIR="$root/models-qw" $base "$PY" "$HERE/generate-run-config.py" --print-shape 2>/dev/null || true)
+[ "$sh" = "flash_next" ] && ok "a 48x512 qwen4exp GGUF is the flash_next shape" || bad "the Flash-Next GGUF's shape is '$sh'"
+sh=$(env MODEL_DIR="$root/models-q4" $base "$PY" "$HERE/generate-run-config.py" --print-shape 2>/dev/null || true)
+[ "$sh" = "q4_lite" ] && ok "a 40x256 / 2048 / 512 qwen4exp GGUF is the q4_lite shape" || bad "the Qwen4 GGUF's shape is '$sh'"
+grep -q 'q4_lite' "$HERE/container-entrypoint.sh" && grep -q 'KV=fp16' "$HERE/container-entrypoint.sh" \
+    && ok "the entrypoint gives q4_lite KV=fp16 and leaves the Flash-Next defaults alone" \
+    || bad "the entrypoint has no q4_lite defaults"
 
 if env MODEL_DIR="$root/models-ds" PACK_DIR="$root/data/packs/dsv41" GPUS=0,1 CONTEXT=8192 $base \
         "$PY" "$HERE/generate-run-config.py" --out "$root/ds41.json" >"$TMP/ds41.log" 2>&1; then

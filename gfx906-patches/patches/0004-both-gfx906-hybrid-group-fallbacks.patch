@@ -1,0 +1,72 @@
+# backend: both (core/session.cpp and core/verify.cpp are in both engines)
+# 0004 - let a gfx906 build use the HIP paths of the batched verify window instead of the NVIDIA-only group entry points.
+#
+# engine/src/kernels/cuda/{kv_q8,native_qsa_indexer,verify_kernels}.cu define four group-batched entry points behind
+# `#if !defined(__HIPCC__)` - kv_append_q8_groups, native_qsa_indexer_append_groups, gdn_step_norm_groups_deferred,
+# gdn_deferred_flush - because the wave32 HIP backend does not use them.  Their callers in core/verify.cpp and
+# core/session.cpp are guarded by `#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)`, and a STRATA_HIP_GFX906
+# build defines *neither* (it compiles the CUDA branches as HIP), so the calls were compiled and the link stopped on:
+#
+#   undefined symbol: strata::kernels::kv_append_q8_groups(...)          (and the other three)
+#
+# The guards gain `&& !defined(STRATA_HIP_GFX906)`, so a gfx906 build takes the same fallbacks the wave32 HIP backend
+# takes - the paths that have run on RDNA - rather than compiling kernels upstream only built for NVIDIA.  The batched
+# window is an optimisation of the decode path; the per-slot and per-row paths below it stay compiled and are what runs.
+#
+# This is the compile-only decision the container takes today: whether the group entry points are also correct on wave64
+# is a measurement nobody has made, so they are not enabled by default.
+#
+# --- the patch -----------------------------------------------------------------------------------------------
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index a8806b21f..22e507c3e 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -197,7 +197,7 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
+ }
+ 
+ void SessionState::flush_gdn_deferred_layer(int64_t ordinal, void* stream) const {
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+     if (!gdn_defer) return;
+     if (ordinal < gdn_ord0 || ordinal >= gdn_ord0 + gdn_defer_layers) {
+         std::fprintf(stderr, "deferred GDN: layer ordinal outside session\n"); std::abort();
+@@ -215,7 +215,7 @@ void SessionState::flush_gdn_deferred(void* stream) const {
+ }
+ 
+ bool SessionState::reset_gdn_deferred(void* stream) const {
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+     if (gdn_defer) return cudaMemset2DAsync(gdn_defer, sizeof(strata::kernels::GdnDeferredHead), 0, sizeof(int32_t),
+                                             (size_t)gdn_alloc * gdn_defer_heads, (cudaStream_t)stream) == cudaSuccess;
+ #else
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 71965015b..a0d3787a7 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -2462,7 +2462,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
+                         ++gg.n;
+                     }
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                     bool deferred = batch_gdn_deferred_on() && keep_rows;
+                     for (int t = tb; deferred && t < te;) {
+                         const int first = t;
+@@ -2651,7 +2651,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 };
+                 auto idx_append = [&](cudaStream_t ns) {
+                     if (tree_rec_) return;
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                     if (batch_rec_ && !g_no_batch_kv && te - tb <= QsaIndexerAppendGroups::kMax) {
+                         QsaIndexerAppendGroups groups{};
+                         bool ok = true;
+@@ -2953,7 +2953,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 if (!sidem) idx_snap(cs);
+                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
+                 bool appended_q8_groups = false;
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                 if (batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
+                     KvAppendQ8Groups groups{};
+                     bool ok = true;

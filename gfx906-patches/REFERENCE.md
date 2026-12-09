@@ -27,7 +27,7 @@ gfx906 is an opt-in, community-tested backend: the maintainers own no gfx906 car
 
 | Model | Engine | Pack | Notes |
 | --- | --- | --- | --- |
-| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` 0.1.61 | `tools/iq_pack.py` | built from this tree; `strata --families` in the image lists what the binary runs |
+| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` 0.1.77 | `tools/iq_pack.py` | built from this tree; `strata --families` in the image lists what the binary runs |
 | DeepSeek-V4.1-Flash | `strata-dsv41` 0.1.59 | `tools/dsv41/pack_gguf.py` | **vendored** (see below); 257 GB (2.00 bpw), 274 GB (2.25 bpw) or 508 GB (UD-Q8_K_XL) of GGUF; the experts stream from VRAM, RAM and the disk |
 
 The Qwen path is built from the sources of the `strata/` submodule — the upstream tree, pinned to a release tag. The
@@ -53,7 +53,7 @@ lists the six files and each change; `patches/README.md` covers the two patches 
 | --- | --- |
 | Host GPU driver | the `amdgpu` kernel driver with ROCm support, and `/dev/kfd` + `/dev/dri` on the host |
 | Docker | Docker with BuildKit (`docker buildx`, the default in current versions) |
-| Network | the build downloads the ROCm tarball (2.2 GiB), clones llama.cpp at the pinned commit, and installs Python packages |
+| Network | the build downloads the ROCm tarball (2.2 GiB) and the server's Python packages. Nothing else is fetched: 0.2.26 vendored ggml in `engine/third_party/` and the packers read GGUF with `terminal/tools/strata_gguf.py` |
 | Disk | the ROCm SDK tree is the large part of the build; then the model — about 1.4 GB of pack per Qwen model, or 257-508 GB of GGUF for DeepSeek |
 | RAM | the expert arena (Qwen) or the RAM store (DeepSeek). A 2-shard 100 GB-class Qwen model wants 48 GB or more; a DeepSeek set wants 64 GB and up, and every GB more means fewer experts read from disk per token |
 | VRAM | 16 GB and up. An MI50 holds a few thousand expert slots plus the KV cache (Qwen), or the experts' share (DeepSeek) |
@@ -118,7 +118,7 @@ gfx906-patches/build-image.sh
 | `ROCM_TARBALL` / `ROCM_TARBALL_URL` | – | the file name, or the whole URL (a mirror, a local file server, an older release) |
 | `ROCM_TARBALL_SHA256` | – | verify the download; without it the build logs that it was not checked |
 | `ROCM_ROOT` | `/opt/rocm` | where ROCm lands inside the image |
-| `LLAMA_CPP_REF` | the commit in [strata/third_party/ggml/VERSION.txt](../strata/third_party/ggml/VERSION.txt) | ggml's source, and `gguf-py` for the packers |
+| - **no ggml argument**: `engine/third_party/strata-ggml` is compiled as it ships (the llama.cpp commit it came from is in `engine/third_party/ggml/VERSION.txt`, an audit record, not a download) | - | nothing to pin |
 | `STRATA_PORTABLE` | `ON` | one binary for older CPUs (AVX2 floor) |
 | `STRATA_BUILD_JOBS` / `STRATA_CMAKE_ARGS` | – | compile jobs / extra CMake flags |
 
@@ -128,13 +128,13 @@ Three stages:
 
 1. **`rocm`** — the TheRock tarball unpacked at `/opt/rocm`, its layout checked, the compiler and device-library paths
    resolved into `/opt/rocm/.strata-rocm-info`, the toolchain proved with a C link and a gfx906 `.hip` compile.
-2. **`builder`** — llama.cpp at the pinned commit, `gfx906-patches/apply-source-patches.sh` (`added-source-files/`,
-   then the patches, into a copy of the `strata/` tree), the tree's two device-free source checks, then
+2. **`builder`** — `gfx906-patches/apply-source-patches.sh` (`added-source-files/`, then the patches, into a copy of the
+   `strata/` tree), the tree's two device-free source checks, then
 
    ```
-   cmake -S /src/strata -B /build -G Ninja \
+   cmake -S /src/strata/engine -B /build -G Ninja \
      -DCMAKE_BUILD_TYPE=Release -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF -DSTRATA_BUILD_DSV41=ON \
-     -DCMAKE_HIP_ARCHITECTURES=gfx906 -DGPU_TARGETS=gfx906 ... (compiler, device libs, pinned llama.cpp)
+     -DCMAKE_HIP_ARCHITECTURES=gfx906 -DGPU_TARGETS=gfx906 ... (compiler, device libs)
    cmake --build /build --target strata strata-dsv41 strata-device
    ```
 
@@ -199,7 +199,7 @@ Everything about this container that can be checked without Docker and without a
 gfx906-patches/verify-container-files.sh
 ```
 
-It compares the pinned llama.cpp commit across this folder and `strata/third_party/ggml/VERSION.txt`, runs the tree's
+It checks that the tree carries its ggml (`engine/third_party/strata-ggml`) and that nothing is cloned at build time,
 two gfx906 source checks, asserts the configure line carries `STRATA_HIP_GFX906` and `STRATA_BUILD_DSV41` and neither
 `STRATA_ENABLE_HIP` nor `STRATA_PREFILL_MMQ`, checks that every `cuda*`/`cublas*` name the DeepSeek sources use is
 mapped, checks the patch set (every patch tagged and applying, a rebuilt tree handled), the vendored engine (sources,
@@ -526,37 +526,103 @@ measurement, not a number to be copied — see "Measuring on your hardware" belo
 
 ## What this build is verified to do
 
-**Built (0.2.15).** Both engines compile and link for gfx906 with the same toolchain this image fetches — TheRock
-`therock-dist-linux-gfx906-10.3.0a20261027`, clang 24 — from the configure line above with
-`-DSTRATA_HIP_GFX906=ON -DSTRATA_BUILD_DSV41=ON -DCMAKE_HIP_ARCHITECTURES=gfx906`, on a tree that was
-`clean checkout + apply-source-patches.sh`:
+**Built (0.2.29, engine 0.1.77).** Built and run on a gfx906 host — 4 x Instinct MI60 (32 GiB each), EPYC 7551P,
+125 GiB of RAM, AlmaLinux 10, rootless podman — with the toolchain this image fetches: TheRock
+`therock-dist-linux-gfx906-10.3.0a20261027`, clang 24. Three binaries compiled and linked from `strata/` at tag v0.2.29
+plus `apply-source-patches.sh` (4 patches), 0 errors, and they report:
 
 ```
-both binaries link cleanly, no 'not found' in ldd, and report:
-$ ./strata --version            -> strata 0.1.61
+$ ./strata --version            -> strata 0.1.77
 $ ./strata --families           -> qwen4exp
-$ ./strata-dsv41 --version      -> strata-dsv41 0.1.61 build vendored-0.1.59
-$ ./strata-dsv41 --pack-info --pack <dir>  -> reads ds4.txt / tensors.txt, names what is missing
+$ ./strata-dsv41 --version      -> strata-dsv41 0.1.77 build vendored-0.1.59
+$ ./strata-device --list-devices -> 4 x "AMD Instinct MI60 / MI50", 32.0 GiB each
 ```
 
-Build time and warning count depend on the host's cores and are not worth quoting; `verify-container-files.sh` checks
-these facts without Docker, a GPU or a compiler.
+The image built from it is `strata-gfx906:0.2.29` (10.7 GB) and starts: the entrypoint reads the model's architecture,
+picks the engine and writes its run config. Build time and warning count depend on the host's cores and are not worth
+quoting; `verify-container-files.sh` checks the same facts without Docker, a GPU or a compiler.
 
 The DeepSeek engine is the vendored 0.1.59 tree (from v0.2.13), so its binary reports the project version this tree
-carries and `vendored-0.1.59` as its build id. Its gfx906 changes were compiled one translation unit at a time when they
-were written; `added-source-files/src/dsv41/GFX906-CHANGES.md` lists them and what each one is for.
+carries and `vendored-0.1.59` as its build id. Its gfx906 changes are in the vendored copy;
+`added-source-files/engine/src/dsv41/GFX906-CHANGES.md` lists them file by file. It compiles and links against
+0.1.77's engine headers unchanged; it needs the tree's ggml (`engine/third_party/strata-ggml`), which a release Strata
+build no longer links, so the module builds and links it (`strata_dsv41.cmake`).
 
-The DeepSeek patches were written against a real gfx906 run; the three bugs that run also found in this directory
-(`FAMILY=auto` refused by `generate-run-config.py`, a trailing apostrophe in the `STRATA_VERSION` ARG comment that
-stopped the build, and ggml type 43 / MXFP8 missing from `tools/gguf_reader.py`) are fixed.
+**Packed and served.** `Qwen3.8-Flash-Next-Q8_0` (6 shards, 188 GB in the model folder) was packed into
+`/data/packs/default` (1.4 GB) by `pack`, the container started, `/v1/models` answered 200 with the model `loaded`, and
+two `/v1/chat/completions` requests were answered correctly through the gfx906 engine — the second, `What is 17*23?`,
+came back `391` with `finish_reason: stop`, `reasoning_content` separated from `content`.
 
-**Served.** Both engines have been run end to end on gfx906 cards: pack made by the packer, `up -d`, health `healthy`,
-answers arriving with `reasoning_content` and `content` separated. Nothing in this folder assumes a number of cards —
-one, two or all of them is `GPUS`, and the engines place layers and experts for what they are given.
+That run was a **one-card, disk-streaming configuration**, not the intended one, and the numbers must be read that way:
+three of the four cards were busy with another workload (7.2 GiB free on GPU 0, 1.0 / 0.3 GiB on two others), so it was
+pinned to `GPUS=0` with `--mmap-experts --expert-cache 2000 --conversation-cache-mib 4096` and `CONTEXT=8192`. What the
+response's own timings said there: prompt 61 tokens at 2.0 tok/s (506 ms/token), 16 predicted at 3.9 tok/s; the decode
+expert cache hit rate 16.8%, and 237 GB of expert reads came from the GGUF on disk for that one request. Those are the
+streaming path's numbers on one card, not the build's speed — on four free cards the model's experts sit in VRAM and the
+numbers are a different thing entirely.
 
-**Not exercised, so treat these as untested rather than broken:** context beyond 8K, `--dspark` on a DeepSeek set
-without a drafter in the pack, `TP` across cards, `VISION=on` pictures, and EXL3 expert sets (their kernels assume a
-matrix-core card — see below).
+What this run also fixed in this folder, because it only shows at run time: the engine (0.1.77) **requires
+`--spec T` with T >= 2** for a native IQ pack, which is the pack this container writes, whether or not a draft layer is
+there (`exit code 2: "it needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK"`).
+`generate-run-config.py` now always passes `--spec` (default 3); before, it passed `--spec 0` when no MTP draft was
+packed, and the start stopped there.
+
+**Not exercised on this port, so treat these as untested rather than broken:** the multi-card layer split (all four
+cards free at once), the DeepSeek engine at run time (there is no DeepSeek-V4.1 GGUF on this host, so `strata-dsv41` was
+build-tested only), the MTP draft layer (not packed for that run), context beyond 8K, `--dspark` without a drafter in
+the pack, `TP` across cards, `VISION=on` pictures, and EXL3 expert sets (their kernels assume a matrix-core card — see
+below).
+
+### The cards' clocks, and what decode is actually waiting on
+
+Read the clocks before blaming a kernel — but read them **under load**. At idle this host's four MI60s sit at sclk
+930 MHz of 1725 and mclk 350 MHz of 1000 with the level on `auto`, which is where DPM is supposed to sit. Under a
+streaming kernel they go to **1725 / 1000 MHz, both maximum**, and the card delivers **772 GB/s** read:
+
+```sh
+gfx906-patches/bench-hbm.sh 30 0        # 2 GiB streaming kernel: GB/s, with sclk/mclk sampled while it runs
+gfx906-patches/gpu-performance-mode.sh  # level + current/max sclk and mclk, every AMD card (a diagnostic)
+```
+
+So the SMU message failures this host logs (`Failed to send message 0x10, response 0x0`, `Failed to export SMU metrics
+table!`, three of the four cards) do **not** stop DPM, and forcing the performance level is not a remedy for anything
+measured here. `--set` below exists for the case where a card genuinely does not ramp.
+
+**Decode on this build is launch-bound, not bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token (top-10 of 512
+experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the measured
+36-41 tok/s is ~12% of it. Per token the engine issues ~1440 small expert GEMMs (1 x 2560 x 640), and
+`bench/launch-overhead.hip` measures a dependent small launch at **11.8 us** on this card: 1440 of them are **~17 ms**
+of the ~25 ms per-token budget. The memory traffic is ~3 ms of it. A layer hand-off is ~10 KB (~0.7 us at the probed
+14 GB/s), so the number of cards is not the lever either.
+
+The levers, in order: **fewer, larger launches** (fused/batched expert products, graph capture), then a smaller quant.
+Not the DPM level, not the memory clock.
+
+```sh
+sudo gfx906-patches/gpu-performance-mode.sh --set            # force the highest DPM level (root-owned sysfs)
+sudo gfx906-patches/gpu-performance-mode.sh --set --profile compute
+sudo gfx906-patches/gpu-performance-mode.sh --set auto       # back to the driver's scaling
+```
+
+`--set` writes `power_dpm_force_performance_level` (and optionally `pp_power_profile_mode`, COMPUTE is index 5 on
+Vega20). It is **not persistent**: a reboot or a driver reload returns `auto`. If it helps, make it permanent:
+
+```
+# /etc/udev/rules.d/99-amdgpu-performance.rules
+ACTION=="add", SUBSYSTEM=="pci", DRIVER=="amdgpu", ATTR{power_dpm_force_performance_level}="high"
+```
+
+If a card's `mclk` stays at its lowest level **while `bench-hbm.sh` is running and busy% is 100**, the SMU is not
+taking the request — a host/driver condition (kernel, firmware, or the card's own state), not something the engine or
+this container can change. Report it with the kernel log lines above. On this host that test passed: the cards ramped
+to maximum and delivered 772 GB/s, so no forcing was needed.
+
+Two more things worth reading on a slow multi-card box, both cheap:
+
+- **PCIe width per card**: `cat /sys/class/drm/card*/device/current_link_width` — a narrow link caps expert streaming
+  and the layer hand-off. The engine prints its own probe (`PCIe probe: 14.2 GB/s`, `6.8 GB/s` on the host above).
+- **Which quant**: a Q8_0 MoE moves about twice the bytes per token of an IQ4 one. Comparing a Q8_0 run on MI60s with
+  an IQ4 run on a Strix Halo is not a comparison of the cards.
 
 ### Measuring on your hardware
 
@@ -622,7 +688,7 @@ what each one does and why. What patches `0003`-`0006` did against the 0.2.7 tre
 `patches/optional/0007-qwen-gfx906-attn-query-swizzle-default.patch` is **qwen**-only and **not applied**:
 `STRATA_GFX906_ATTN_QUERY_SWIZZLE` on by default (unset = on, `0`/`false`/empty = off). Upstream's own bench is why it
 exists: +14.6% on the QSA attention component, +1.19% prompt, −1.05% latency, token ids unchanged
-(`strata/bench/results/2026-10-08-gfx906-qsa-query-swizzle`). To use it, copy it into `patches/` and rebuild
+(`strata/docs/bench-results/2026-10-08-gfx906-qsa-query-swizzle`). To use it, copy it into `patches/` and rebuild
 (`patches/README.md`); the compose file already sets the same switch at run time.
 
 `added-source-files/include/strata/dsv41/hip_gfx906.h` is the one new file: `hip_extra.h`'s mappings plus the few names

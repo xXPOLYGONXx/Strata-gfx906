@@ -1,0 +1,36 @@
+# backend: both (every HIP source of the engine, whichever engine is being built)
+# 0003 - include the HIP runtime in every HIP translation unit, the way nvcc does for CUDA.
+#
+# nvcc prepends cuda_runtime.h to every translation unit; clang in HIP mode prepends nothing.  Engine headers rely on the
+# nvcc behaviour: include/strata/kernels/kv_fp8.hpp (and kv_stream.hpp, qsa_decode_attn.hpp) use __forceinline__ and
+# uint8_t in their declarations and are included *before* the .cu file's own <cuda_runtime.h>, so a gfx906 build of
+# 0.2.29 stops in the first file that includes them:
+#
+#   src/kernels/cuda/qsa.cu:47 -> include/strata/kernels/kv_stream.hpp:24 ->
+#     include/strata/kernels/qsa_decode_attn.hpp:17 -> include/strata/kernels/kv_fp8.hpp:49:
+#       error: unknown type name '__forceinline__'    (then a cascade of 'unknown type name uint8_t')
+#
+# The fix is the one line below: the same -include for the HIP language that nvcc applies to CUDA.  The gfx906 toolchain
+# puts include/strata/platform/hip_compat/ first on the include path, so `cuda_runtime.h` resolves to the compat header
+# and every TU gets exactly the header set a CUDA build starts with.  It is appended after the toolchain's own
+# include_directories() on purpose: CMake's HIP compiler test compiles before that directory exists, and a force-include
+# it cannot resolve would fail the configure instead of a source file.
+#
+# Behaviour: no device code changes; the runtime header is the one each CUDA TU already includes, only earlier.
+#
+# --- the patch -----------------------------------------------------------------------------------------------
+diff --git a/engine/cmake/backends/hip.cmake b/engine/cmake/backends/hip.cmake
+index d3c0ca0fd..f84055b32 100644
+--- a/engine/cmake/backends/hip.cmake
++++ b/engine/cmake/backends/hip.cmake
+@@ -19,6 +19,10 @@ macro(strata_hip_gfx906_toolchain)
+   target_link_libraries(CUDA::cublas INTERFACE roc::hipblas CUDA::cudart)
+   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
++  # nvcc includes cuda_runtime.h in every TU; clang in HIP mode does not, and the engine headers use
++  # __forceinline__ and uint8_t before their own runtime include (kv_fp8.hpp, kv_stream.hpp, qsa_decode_attn.hpp).
++  # The compat directory is first on the include path, so this is the same header set a CUDA build gets.
++  string(APPEND CMAKE_HIP_FLAGS " -include cuda_runtime.h")
+   add_compile_definitions(STRATA_HIP_GFX906=1)
+   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
+   set(_strata_gpu_runtime_target CUDA::cudart)

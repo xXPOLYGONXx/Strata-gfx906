@@ -79,7 +79,30 @@ row scaling. That is the T≥2 regime (verify windows and prefill), and it sits 
 3. **ILP.** The engine's grouped kernel is a GEMV-shaped design (one row per lane, one dependent chain). The
    measured ILP-1 → ILP-8 delta on the raw dot is 9.7 → 36.2 TOPS (**3.7×**) at fixed instruction choice.
 
-## 5. The work, in order (with the files)
+## 5. Step 1 is DONE — and it needed a dispatch line, not a new kernel (measured)
+
+The gap was already solved in the tree, for other formats. `native_expert_grouped`'s `STRATA_EXPERT_V2K` path
+uses `s27_gu_kernel` / `s27_down_kernel`, which split each format's dot into `S27<T>::load` (everything that
+depends on the weight) and `apply` (the activation words), so a weight word is decoded once and applied to
+several entries. Its condition listed only Q4_K / Q5_K gate/up, so **Q8_0 gate/up** fell to
+`native_gu_kernel` / `native_down_kernel` — the file's own comment calls them *"one entry at a time, the weight
+words re-read per column"*.
+
+Patch `0006-both-gfx906-q8-row-blocked-experts.patch` adds Q8_0 to that dispatch and makes the path the
+default in a gfx906 build (`STRATA_EXPERT_V2K=0` restores the old kernels). Measured on this host
+(`native_expert_bench`, real Q8_0 rows, 10 groups, whole call: gate/up + SwiGLU + q8_1 + down):
+
+| tokens/group | before | after | speedup |
+| --- | --- | --- | --- |
+| 1 | 92.3 µs | 91.2 µs | 1.01x (no regression) |
+| 4 | 242.6 µs | **129.1 µs** | **1.88x** |
+| 8 | 471.7 µs | **232.0 µs** | **2.03x** |
+
+`0 differing` at every width against the reference kernels, so the arithmetic is unchanged. Effective rate at
+T=8 rises 1.31 -> 2.26 TFLOPS — so roughly half of the ~28x gap to the 36.2 TOPS ceiling is still there, and a
+from-scratch kernel remains worth writing, but it now starts from 2.26 TFLOPS rather than 1.31.
+
+## 6. The work, in order (with the files)
 
 1. **Structure, not instructions, first.** Take `native_w11_kernel` (moe_fused_iq.cu) — fused gate/up pair,
    LDS double-buffered weights, K-staged per-16 scales, SwiGLU in registers — and give it a gfx906 body whose
@@ -92,7 +115,7 @@ row scaling. That is the T≥2 regime (verify windows and prefill), and it sits 
    Raise ILP (several accumulators per lane) and rows per block before touching anything else.
 4. **Then** autotune tile/block/unroll under the §4 budgets, as the brief suggests.
 
-## 6. How to validate (protocol that already exists)
+## 7. How to validate (protocol that already exists)
 
 - `native_expert_bench <shard1.gguf> <layers> <groups> <tokens/group> <ref mode> <mode> [iters]` — prints
   µs, GB/s and **bitwise** equality per layer; the mode/mode A/B is exactly what a new kernel needs.
@@ -102,7 +125,7 @@ row scaling. That is the T≥2 regime (verify windows and prefill), and it sits 
 - Acceptance for any change: bitwise-equal output, ≥2× the current GB/s at T=4, no T=1 regression, and the
   container rules (`verify-container-files.sh`, opt-in switch, measured win before a default changes).
 
-## 7. What this does NOT fix
+## 8. What this does NOT fix
 
 - Decode's 0.60–0.64 ms/layer window (`bench-results/2026-12-09-gfx906-roundtrip/`) is a serial chain of
   ~20 small kernels per layer at 94.5% of the window; a faster expert GEMM narrows only its ~0.09 ms share

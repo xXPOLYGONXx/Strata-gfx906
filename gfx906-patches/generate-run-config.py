@@ -371,7 +371,12 @@ def build_qwen(shard1: Path) -> dict:
     if ple is not None:
         args += ["--ple-gguf", str(ple)]
     args += ["--expert-profile", str(expert_profile(name)), "--expert-cache", env_str("EXPERT_CACHE", "auto")]
-    args += ["--prefill", env_str("PREFILL", "512")]
+    # 1024 rather than 512: a prompt chunk's expert bytes are read once per chunk, so while the expert tier is
+    # smaller than the model the chunk size is nearly free throughput (2x the tokens for the same bytes).  The
+    # engine steps the chunk down (6144..512) when a stage's prompt buffers do not fit, so a too-large value
+    # degrades to the largest that does.  PREFILL=256 is the value the 2-card Qwen4 runs used before that
+    # step-down was trusted; Qwen4-35B on 4 cards holds the chunk comfortably.
+    args += ["--prefill", env_str("PREFILL", "1024")]
 
     # --spec is the verify window, and the engine requires one of at least 2 for a native (IQ) pack - the pack this
     # container writes - whether or not a draft layer is there (engine 0.1.77: "it needs --native SHARD1, --spec T

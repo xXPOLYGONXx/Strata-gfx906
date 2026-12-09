@@ -48,6 +48,15 @@ Design, following the brief's three rules:
 Not in scope, deliberately: `dot8` (an int4 instruction — irrelevant to Q8, and pointless before the
 structure is fixed), `dot2`/fp16 (Q8 is int8), and any rewrite of the dense GEMVs (already 63–80% of peak).
 
+## 2b. Status (what is already done)
+
+**Step 2 landed as a dispatch fix, not a new kernel.** The row-blocked kernels the plan describes already
+exist in the tree (`s27_gu_kernel` / `S27<T>`, behind `STRATA_EXPERT_V2K`) but their condition omitted **Q8_0
+gate/up**, sending every Q8_0 layer to the "weight words re-read per column" kernels. Patch
+`0006-both-gfx906-q8-row-blocked-experts.patch` adds Q8_0, defaults the path on in a gfx906 build, and is
+validated on `native_expert_bench`: **1.88x at T=4, 2.03x at T=8, `0 differing`, T=1 unchanged**.
+A from-scratch kernel is still the path to the remaining ~half of the gap (2.26 of 36.2 TOPS).
+
 ## 3. Order of work
 
 **Step 0 — baseline the real config (no code, ~1 hour of runs).**

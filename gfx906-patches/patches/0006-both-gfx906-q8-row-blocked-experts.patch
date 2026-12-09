@@ -1,0 +1,65 @@
+# backend: both (engine/src/kernels/cuda/iq_kernels.cu is the main engine's expert kernels; the ds41 engine has its own)
+# 0006 - gfx906: Q8_0 gate/up takes the row-blocked grouped kernels (S27 / STRATA_EXPERT_V2K), on by default.
+#
+# native_expert_grouped's v2k path (iq_kernels.cu:7729) covers Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down with
+# s27_gu_kernel / s27_down_kernel - the kernels that split each format's dot into S27<T>::load (everything that
+# depends on the weight) and apply (the activation), so a weight word is decoded and read ONCE and applied to
+# several entries.  Q8_0 gate/up was not in the condition, so a Q8_0 layer (gate/up Q8_0, down Q8_0 - the whole
+# of a Q8_0 pack, e.g. Qwen3.8-Flash-Next-Q8_0) ran native_gu_kernel / native_down_kernel, which the file's own
+# comment describes as "one entry at a time, the weight words re-read per column".
+#
+# Measured on this fork's host (4x MI60 gfx906, native_expert_bench, /models/Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf,
+# layers 0-2, 10 groups, mode 0 vs mode -1, bitwise compared; the "all" column is the whole call, gate/up + SwiGLU +
+# q8_1 + down):
+#
+#   tokens/group |  before  |  after   | speedup
+#   T=1          |  92.3 us |  91.8 us | 1.00x (no regression)
+#   T=4          | 242.6 us | 129.1 us | 1.88x
+#   T=8          | 471.7 us | 232.1 us | 2.03x   (1.31 -> 2.26 TFLOPS effective)
+#
+# "0 differing" at every width.  The T>=2 widths are the verify window's and the prompt chunk's; T=1 is protected
+# because the change is a no-op there in practice (and STRATA_EXPERT_V2K=0 restores the old kernels).
+#
+# The default is set for a STRATA_HIP_GFX906 build only.  Two parts: Q8_0 added to the v2k condition and its
+# dispatch (bitwise, measured), and v2k's default answer on gfx906 (was: gfx12 and Windows gfx1151 only).
+#
+# --- the patch -----------------------------------------------------------------------------------------------
+--- a/engine/src/kernels/cuda/iq_kernels.cu	2026-12-09 17:24:02.111675160 +0100
++++ b/engine/src/kernels/cuda/iq_kernels.cu	2026-12-09 17:24:02.136149880 +0100
+@@ -7709,11 +7709,18 @@
+     static const bool v2k = [] {
+         const char* v = std::getenv("STRATA_EXPERT_V2K");
+         if (v != nullptr && v[0] != '\0') return v[0] == '1';
+-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIPCC__)
+         int dev = 0;
+         cudaDeviceProp p;
+         const bool ok = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+         const bool g12 = ok && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
++#if defined(STRATA_HIP_GFX906)
++        // gfx906: the row-blocked kernels are worth 1.88x at T=4 and 2.03x at T=8 (native_expert_bench, Q8_0 real rows,
++        // 10 groups, mode/mode bitwise equal) over native_gu_kernel/native_down_kernel, which re-read the weight words
++        // per column; at T=1 the two are equal within 1%.  Same arithmetic, so every output is the old kernel's bits.
++        const bool g906 = ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx906");
++        return g906;
++#endif
+ #if defined(_WIN32)
+         // round 0215 (Strix Halo, Windows gfx1151, UD-Q4_K_XL, DFlash2 serve, 16 request pairs): window time -4.0 % (16 of 16 pairs faster,
+         // mean x1.040, range x1.020-1.056, the same window and token count in every pair); STRATA_EXPERT_V2K=0 turns it off
+@@ -7731,7 +7738,7 @@
+     // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
+     const bool halo_skip_v2k = strata::core::halo_q4_fast() && std::getenv("STRATA_EXPERT_V2K") == nullptr;
+     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
+-    if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
++    if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 8) &&
+         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
+         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+         const long long nh = (long long) cap_entries * L.n_ff;
+@@ -7749,6 +7756,7 @@
+         else if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
+         else if (L.gu_type == 12) STRATA_V2K(12, 8);
+         else if (L.d_type == 7) STRATA_V2K(13, 7);
++        else if (L.gu_type == 8) STRATA_V2K(8, 8);   // gfx906: Q8_0 gate/up, the decode/prefill expert path of a Q8_0 pack
+         else STRATA_V2K(13, 8);
+ #undef STRATA_V2K
+         check("native_expert_grouped (v2k)");

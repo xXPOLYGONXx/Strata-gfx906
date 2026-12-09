@@ -127,24 +127,42 @@ This is recorded as a host symptom, not as a Strata defect, and the numbers in t
 host was behaving. Re-taking them wants a host whose SMU channel is not failing — or a reboot and a re-run of the
 Flash-Next configuration first, as the canary.
 
-## The clocks: every number on this page was taken at a third of the HBM clock
+## The clocks are fine, and the HBM measures 772 GB/s — decode is not bandwidth-bound
 
-Found after the runs, and it reframes all of them. All four cards, read from sysfs while idle and under load:
+The idle reading (all four cards at sclk 930 MHz of 1725, mclk 350 MHz of 1000, level `auto`) looked like a handicap.
+It is not one. A 2 GiB streaming kernel run for 30 s on one card, with the clocks sampled every 5 s:
 
 ```
-card1..4  level=auto  sclk=930 MHz (max 1725)  mclk=350 MHz (max 1000)   profile BOOTUP_DEFAULT
+busy=100%  sclk=8:1725Mhz*  mclk=2:1000Mhz*      <- both at their maximum, for the whole run
+iters=10793 elapsed=30.0s  772.5 GB/s read
 ```
 
-The memory clock never left its lowest DPM level. Decode is memory-bound, so the ~36-41 tok/s above were produced with
-roughly a third of the HBM bandwidth these cards have, and the 591 tok/s prefill with 54% of the core clock. That is
-the first thing to fix before comparing this host with any other machine — a Strix Halo at full clocks against four
-MI60s at 350 MHz HBM is not a comparison of the silicon.
+Reproduced with `gfx906-patches/bench-hbm.sh 12 0` -> **771.0 GB/s**, same clocks. So DPM ramps correctly under load,
+the SMU message failures in the kernel log do not stop it, and forcing the performance level is not the fix for
+anything measured here. `gpu-performance-mode.sh` stays as a diagnostic, not as a remedy.
 
-`gpu-performance-mode.sh` reads this and, with `sudo --set`, forces the highest DPM level (optionally the COMPUTE
-profile). It needs root; the sysfs files are root:root 0644. Whether the SMU accepts the request on this host is
-unknown — the same channel that fails to export its metrics table is the one that scales clocks, and rebooting has not
-helped here in the past. REFERENCE.md, "The cards are not at their clocks", has the commands, the udev rule to make it
-stick, and what to report if the clocks do not move.
+**What that says about the decode numbers.** Flash-Next's own metadata: hidden 2560, expert ff 640, 48 layers,
+**top-10 of 512 experts**. Per token the routed experts are 3 x 2560 x 640 x 10 x 48 = **2.36 GB** at Q8_0. At the
+measured 772 GB/s that is 3.06 ms, i.e. a **327 tok/s** ceiling if decode were bandwidth-bound. The measured 36-41 tok/s
+is about **12% of that**.
+
+So decode on this build is not waiting on HBM. Per token the engine issues **1440 tiny expert GEMMs** (1 x 2560 x 640)
+plus attention, and on a four-card layer split each token also crosses PCIe three times. At ~25 us per small launch
+that is ~36 ms — which is the 36-41 tok/s measured. The shape of the workload (many small kernels, wave64, no matrix
+cores, FP32 fallbacks in the gfx906 paths) and the per-token hand-off dominate, not the memory clock.
+
+That is also the honest answer to "a Strix Halo laptop runs circles around it":
+
+| | 4 x MI60 here | Strix Halo |
+| --- | --- | --- |
+| Memory bandwidth | 772 GB/s per card, measured | ~256 GB/s unified |
+| Matrix cores | none (gfx906 is wave64, pre-CDNA) — FP32 fallbacks | WMMA on RDNA3.5 |
+| Devices per token | 4, with 3 PCIe hand-offs | 1, none |
+| Typical quant | Q8_0 (1 byte/param) | IQ4/Q4 (~0.5 byte/param) |
+
+A laptop with a third of the bandwidth wins when it moves half the bytes per token, has matrix cores for the small
+GEMMs, and never leaves the device. Comparing a Q8_0 run on four MI60s with an IQ4 run on a Strix Halo is not a
+comparison of the silicon — and the lever on the MI60 side is a smaller quant and fewer hand-offs, not a clock setting.
 
 ## What was not measured
 

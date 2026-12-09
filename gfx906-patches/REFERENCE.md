@@ -573,28 +573,31 @@ build-tested only), the MTP draft layer (not packed for that run), context beyon
 the pack, `TP` across cards, `VISION=on` pictures, and EXL3 expert sets (their kernels assume a matrix-core card — see
 below).
 
-### The cards are not at their clocks
+### The cards' clocks, and what decode is actually waiting on
 
-Before blaming a kernel, read the clocks. On the MI60 host this fork was measured on, all four cards were at:
-
-```
-card1..4  level=auto  sclk=930 MHz (max 1725)  mclk=350 MHz (max 1000)
-```
-
-That is the **idle** reading, and idle is where DPM is supposed to sit — the question is what the clocks do *while
-decoding*. Decode is memory-bound, so a card that stays at 350 MHz HBM while busy carries a ~2.8x handicap on token
-generation before any kernel is considered, and it presents as "the engine is slow" or "a laptop beats four MI60s".
-`bench-gfx906.sh` samples sclk, mclk and busy% every 5 s during the request sequence and prints the maximum per card;
-that is the reading that answers it, and it needs no root. On this host the level was `auto` with the BOOTUP_DEFAULT
-profile, one start-up sample showed mclk briefly at 800 MHz (so DPM is not dead), and the kernel log carries
-`amdgpu: Failed to send message 0x10, response 0x0` and `[powerplay] Failed to export SMU metrics table!` on three of
-the four cards — the SMU channel the driver scales clocks and reads metrics through is failing there.
+Read the clocks before blaming a kernel — but read them **under load**. At idle this host's four MI60s sit at sclk
+930 MHz of 1725 and mclk 350 MHz of 1000 with the level on `auto`, which is where DPM is supposed to sit. Under a
+streaming kernel they go to **1725 / 1000 MHz, both maximum**, and the card delivers **772 GB/s** read:
 
 ```sh
-gfx906-patches/gpu-performance-mode.sh              # read: level, current and max sclk/mclk, every AMD card
-sudo gfx906-patches/gpu-performance-mode.sh --set   # force the highest DPM level (writes root-owned sysfs)
+gfx906-patches/bench-hbm.sh 30 0        # 2 GiB streaming kernel: GB/s, with sclk/mclk sampled while it runs
+gfx906-patches/gpu-performance-mode.sh  # level + current/max sclk and mclk, every AMD card (a diagnostic)
+```
+
+So the SMU message failures this host logs (`Failed to send message 0x10, response 0x0`, `Failed to export SMU metrics
+table!`, three of the four cards) do **not** stop DPM, and forcing the performance level is not a remedy for anything
+measured here. `--set` below exists for the case where a card genuinely does not ramp.
+
+**Decode on this build is latency-bound, not bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token (top-10 of 512
+experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the measured
+36-41 tok/s is ~12% of it. Per token the engine issues ~1440 small expert GEMMs (1 x 2560 x 640) and, on a four-card
+split, three PCIe hand-offs. That is where the time goes — many small kernels on wave64 with no matrix cores, not the
+memory clock. A smaller quant and fewer cards per model are the levers.
+
+```sh
+sudo gfx906-patches/gpu-performance-mode.sh --set            # force the highest DPM level (root-owned sysfs)
 sudo gfx906-patches/gpu-performance-mode.sh --set --profile compute
-sudo gfx906-patches/gpu-performance-mode.sh --set auto   # back to the driver's scaling
+sudo gfx906-patches/gpu-performance-mode.sh --set auto       # back to the driver's scaling
 ```
 
 `--set` writes `power_dpm_force_performance_level` (and optionally `pp_power_profile_mode`, COMPUTE is index 5 on
@@ -605,9 +608,10 @@ Vega20). It is **not persistent**: a reboot or a driver reload returns `auto`. I
 ACTION=="add", SUBSYSTEM=="pci", DRIVER=="amdgpu", ATTR{power_dpm_force_performance_level}="high"
 ```
 
-If `mclk` stays at 350 MHz with the level on `high`, the SMU is not taking the request — that is a host/driver
-condition (kernel, firmware, or the card's own state), not something the engine or this container can change, and no
-amount of rebooting has helped on this host. Report it with the kernel log lines above.
+If a card's `mclk` stays at its lowest level **while `bench-hbm.sh` is running and busy% is 100**, the SMU is not
+taking the request — a host/driver condition (kernel, firmware, or the card's own state), not something the engine or
+this container can change. Report it with the kernel log lines above. On this host that test passed: the cards ramped
+to maximum and delivered 772 GB/s, so no forcing was needed.
 
 Two more things worth reading on a slow multi-card box, both cheap:
 

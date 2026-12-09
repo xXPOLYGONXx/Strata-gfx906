@@ -1,6 +1,7 @@
 # gfx906 kernel audit — where the arithmetic goes, and what a gfx906 kernel must do
 
-Written 2026-12-09 on this host (4 × MI60, gfx906, wave64). Every number here was measured in this session
+Written 2026-12-09 on this host (4 × MI60, gfx906, wave64). The plan that follows from it is
+`KERNEL-PLAN.md`. Every number here was measured in this session
 with the sources cited; nothing is inferred from arithmetic alone. Companion numbers:
 `bench-results/2026-12-09-gfx906-roundtrip/README.md` (where a decode token goes).
 

@@ -13,6 +13,10 @@
 #   gfx906-patches/added-source-files/<path>     copied to <tree>/<path>     (new files; the dsv41 gfx906 header)
 #   gfx906-patches/patches/*.patch  applied, in name order
 #
+# Paths are the tree's own, so a file added to the engine is added-source-files/engine/<path> and one added to the server
+# is added-source-files/terminal/<path> (upstream moved the top level into app/ engine/ terminal/ docs/ tools/ for 0.2.16; before
+# that the same path had no prefix).  Patches carry the same prefixes, so they apply with -p1 from the tree root either way.
+#
 # each patch says at the top which backend it belongs to:
 #
 #   # backend: both      both engines (`strata` and `strata-dsv41`)
@@ -70,12 +74,14 @@ set -- "$DIR"/*.patch
 apply_patch() {
     p=$1
     tag=$2
-    if git apply --check --reverse "$p" 2>/dev/null; then
+    # -C "$ROOT": the tree is not necessarily the working directory (the image's is /src, the tree /src/strata), and
+    # the patch paths are the tree's own
+    if git -C "$ROOT" apply --check --reverse "$p" 2>/dev/null; then
         say "[patches] $tag $(basename "$p"): already applied"
         return 0
     fi
-    if git apply --check "$p" 2>/dev/null; then
-        git apply "$p"
+    if git -C "$ROOT" apply --check "$p" 2>/dev/null; then
+        git -C "$ROOT" apply "$p"
         say "[patches] $tag $(basename "$p"): applied"
         return 0
     fi
@@ -84,7 +90,9 @@ apply_patch() {
         say "[patches] $tag $(basename "$p"): applied (patch)"
         return 0
     fi
-    say "[X] $(basename "$p") does not apply to this tree.  Refresh it against the current sources:"
+    say "[X] $(basename "$p") does not apply to this tree.  git apply says:"
+    git -C "$ROOT" apply --check "$p" 2>&1 | sed 's/^/    /' | head -10
+    say "    Refresh it against the current sources:"
     say "    cd <tree> && git apply gfx906-patches/patches/$(basename "$p")   # fix the rejects, then"
     say "    git diff > gfx906-patches/patches/$(basename "$p")"
     exit 1

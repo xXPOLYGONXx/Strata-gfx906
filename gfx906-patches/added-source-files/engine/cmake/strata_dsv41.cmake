@@ -5,11 +5,13 @@
 # entry is left for Strata 0.2.13 and earlier.  This container still serves DeepSeek-V4.1-Flash on the MI50s, so the
 # engine comes back as vendored sources:
 #
-#   src/dsv41/            gfx906-patches/added-source-files/src/dsv41 (v0.2.13's tree, MIT, Project Maya's maya-ds4)
-#   tools/dsv41/          .../added-source-files/tools/dsv41 (the packer and its helpers)
-#   cmake/strata_dsv41.cmake   this file, installed by apply-source-patches.sh
+#   engine/src/dsv41/                    gfx906-patches/added-source-files/engine/src/dsv41 (v0.2.13's tree, MIT, Project
+#                                        Maya's maya-ds4; the tree prefix is engine/ since 0.2.16)
+#   engine/include/strata/dsv41/         .../added-source-files/engine/include/strata/dsv41 (its headers)
+#   engine/cmake/strata_dsv41.cmake      this file, installed by apply-source-patches.sh
+#   terminal/tools/dsv41/                .../added-source-files/terminal/tools/dsv41 (the packer and its helpers)
 #
-# and one patch (patches/0002-ds41-vendored-engine-cmake.patch) calls it from CMakeLists.txt, right after the gfx906
+# and one patch (patches/0002-ds41-vendored-engine-cmake.patch) calls it from engine/CMakeLists.txt, right after the gfx906
 # backend has set up CUDA::cudart / CUDA::cublas and its include directories.
 #
 # What is different from upstream's own block (v0.2.13, cmake/strata_gpu_engine.cmake), and why:
@@ -22,7 +24,8 @@
 #     hip_extra.h already is on the wave32 backend.
 #
 # The engine's own gfx906 changes (no WMMA kernels, no cuda_bf16/4 headers, no __ldcv - the same set this container
-# carried as patches 0003-0006 against the 0.2.7 tree) are baked into the vendored copy; added-source-files/src/dsv41/
+# carried as patches 0003-0006 against the 0.2.7 tree) are baked into the vendored copy;
+# added-source-files/engine/src/dsv41/
 # GFX906-CHANGES.md lists them file by file.
 
 macro(strata_dsv41_engine)
@@ -40,7 +43,18 @@ macro(strata_dsv41_engine)
     message(FATAL_ERROR
       "STRATA_BUILD_DSV41=ON but src/dsv41 is not in this tree.  The engine is vendored by this container: run "
       "gfx906-patches/apply-source-patches.sh <tree> (the image does it before CMake), or check out v0.2.13 and "
-      "copy its src/dsv41 there.")
+      "copy its src/dsv41 there (the engine's source root, engine/ in 0.2.16 and later).")
+  endif()
+
+  # ---- ggml: this engine's CPU lane uses ggml-cpu's row dots and ggml's block types ----
+  # A release Strata engine links no ggml from 0.2.26 on (Strata has its own CPU pool); the vendored
+  # third_party/strata-ggml is still in the tree for the parity tests, and this engine needs it:
+  # ggml_get_type_traits_cpu(), ggml_cpu_init(), ggml_row_size(), ggml_type_size() and the Q8_K / Q8_0 dots
+  # (ds4_gg_cpu.cpp).  strata_ggml_configure_root() is where the tree builds ggml-base and ggml-cpu, with the same
+  # portable / BMI2 options as any other Strata build; patch 0002 turns GGML_BMI2 off here because AMD Zen 1/2 run
+  # _pdep_u64 in microcode and ggml's IQ1_S / IQ1_M dots use it.
+  if(NOT TARGET ggml-base)
+    strata_ggml_configure_root()
   endif()
 
   # ---- the vendored kernels (EXL3, the sampler, the expert window), as upstream carried them ----
@@ -53,7 +67,7 @@ macro(strata_dsv41_engine)
   endif()
   target_include_directories(strata_dsv41_kernels PUBLIC
                              ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  target_link_libraries(strata_dsv41_kernels PUBLIC ${_strata_gpu_runtime_target})
+  target_link_libraries(strata_dsv41_kernels PUBLIC ${_strata_gpu_runtime_target} ggml-base)
 
   # ---- the engine ----
   add_executable(strata-dsv41
@@ -76,7 +90,7 @@ macro(strata_dsv41_engine)
   target_include_directories(strata-dsv41 PRIVATE
                              ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
                              ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
-  target_link_libraries(strata-dsv41 PRIVATE strata_prefill strata_dsv41_kernels
+  target_link_libraries(strata-dsv41 PRIVATE strata_prefill strata_dsv41_kernels ggml-base ggml-cpu
                                           ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
   find_package(Threads REQUIRED)
   target_link_libraries(strata-dsv41 PRIVATE Threads::Threads)

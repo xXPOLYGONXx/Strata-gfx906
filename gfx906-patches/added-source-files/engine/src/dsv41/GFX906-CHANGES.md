@@ -30,5 +30,5 @@ than on the device.  What the build is verified to do, and what is not exercised
 When upstream's tree is taken again (a newer release, another vendoring), regenerate this list with:
 
 ```sh
-diff -rq <vX.Y.Z>/src/dsv41 gfx906-patches/added-source-files/src/dsv41
+diff -rq <v0.2.13>/src/dsv41 gfx906-patches/added-source-files/engine/src/dsv41
 ```

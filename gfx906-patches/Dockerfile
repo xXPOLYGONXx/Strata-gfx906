@@ -42,8 +42,8 @@
 #   rocm     plain base + the TheRock gfx906 tarball in /opt/rocm, its layout checked (runtime libraries, a gfx906
 #            kernel pack, the compiler, the device libraries), and the resolved paths written to
 #            /opt/rocm/.strata-rocm-info
-#   builder  rocm + build tools: llama.cpp at the pinned commit, the patches, the two source checks, then the three
-#            binaries (strata, strata-dsv41, strata-device)
+#   builder  rocm + build tools: the patches, the two source checks, then the three binaries (strata, strata-dsv41,
+#            strata-device)
 #   runtime  plain base + the ROCm tree copied in (no compilers from the build) + the server and the engines
 #
 # Build arguments (all optional):
@@ -54,8 +54,7 @@
 #   ROCM_TARBALL        the file name under ROCM_BASE_URL                  therock-dist-linux-gfx906-<version>.tar.gz
 #   ROCM_TARBALL_URL    the whole URL; overrides the three above (a mirror, a file server, an older release)
 #   ROCM_TARBALL_SHA256 sha256 of the tarball; optional, and the build says when it was not checked
-#   LLAMA_CPP_REPO      where ggml comes from                              https://github.com/ggml-org/llama.cpp.git
-#   LLAMA_CPP_REF       the pinned commit (third_party/ggml/VERSION.txt)
+#   STRATA_VERSION      the engine's project() version, for the image label   0.1.77
 #   STRATA_PORTABLE     ON: one binary for older CPUs (AVX2 floor), like the community MI50 build
 #   STRATA_BUILD_JOBS   parallel compile jobs                              the builder's CPU count
 #   STRATA_CMAKE_ARGS   extra CMake flags, as one string (appended to the configure line)
@@ -204,8 +203,6 @@ RUN set -eux; \
 FROM rocm AS builder
 
 ARG ROCM_ROOT=/opt/rocm
-ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_CPP_REF=3cf03257f219afbe7334045ff7c6a06ac68c627d
 ARG STRATA_PORTABLE=ON
 ARG STRATA_BUILD_JOBS=
 ARG STRATA_CMAKE_ARGS=
@@ -213,9 +210,10 @@ ARG STRATA_CMAKE_ARGS=
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/sh", "-c"]
 
-# cmake/ninja for the build, git for the pinned llama.cpp, python3 for the two source checks, patch for the patch files
-# (and as the fallback applier, so it is installed whether or not git works on the copied tree).  The C/C++ toolchain,
-# libc6-dev and pkg-config come with the base of this stage (the rocm stage installs build-essential).
+# cmake/ninja for the build, git for the patch files (git apply, and the fallback patch(1) below), python3 for the two
+# source checks.  The C/C++ toolchain, libc6-dev and pkg-config come with the base of this stage (the rocm stage installs
+# build-essential).  No network is needed here: since 0.2.26 the tree carries its ggml in engine/third_party/ and its
+# GGUF reader in terminal/tools/strata_gguf.py, so nothing is cloned or downloaded at build time.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -225,24 +223,12 @@ RUN set -eux; \
     cmake --version | head -1; \
     ninja --version
 
-# ggml comes from llama.cpp at the commit the Strata tree pins (strata/third_party/ggml/VERSION.txt); this layer is
-# cached by the two arguments, so editing anything else does not fetch it again.
-RUN set -eux; \
-    git init -q /opt/llama.cpp; \
-    cd /opt/llama.cpp; \
-    git remote add origin "${LLAMA_CPP_REPO}"; \
-    if ! git fetch -q --depth 1 origin "${LLAMA_CPP_REF}"; then \
-        echo "shallow fetch of ${LLAMA_CPP_REF} failed; trying a full fetch"; \
-        git fetch -q origin "${LLAMA_CPP_REF}"; \
-    fi; \
-    git checkout -q FETCH_HEAD; \
-    test -f ggml/CMakeLists.txt || { echo "not a llama.cpp checkout" >&2; exit 1; }; \
-    test -f ggml/src/ggml-cuda/common.cuh || { echo "the checkout has no ggml-cuda (the gfx906 MMQ sources need it)" >&2; exit 1; }
-
 # The context is this repository, and it holds two things: `strata/`, the upstream Strata tree (a git submodule pinned
 # to a release tag - the engine's sources), and `gfx906-patches/`, this container's own files (patches, added sources, the
-# scripts).  Everything below reads the engine's sources from /src/strata; the paths inside the tree are the upstream
-# ones, so patches and docs that name `src/...`, `CMakeLists.txt` or `third_party/...` still mean /src/strata/<that>.
+# scripts).  Everything below reads the tree from /src/strata; since 0.2.16 its top level is engine/ (sources, CMake,
+# third_party), terminal/ (the server and the model tools), app/ and docs/, so the engine's CMakeLists.txt is
+# /src/strata/engine/CMakeLists.txt and the paths patches and docs name are the tree's own (engine/src/...,
+# terminal/tools/...).
 WORKDIR /src
 COPY . /src
 
@@ -253,12 +239,12 @@ RUN sh /src/gfx906-patches/apply-source-patches.sh /src/strata
 # Two static checks that need no GPU: they assert the CMake wiring the gfx906 build depends on (#3172, #3271) and the
 # runtime guard's architecture matching.  If a future upstream change drops one, the build stops here, by name.
 RUN set -eux; \
-    python3 /src/strata/tools/test_gfx906_build_files.py; \
-    python3 /src/strata/bench/test_gfx906_qsa_query_swizzle_guard.py
+    python3 /src/strata/terminal/tools/test_gfx906_build_files.py; \
+    python3 /src/strata/engine/bench/test_gfx906_qsa_query_swizzle_guard.py
 
 # The gfx906 configure line from strata/docs/AMD_HIP.md, with the compiler and device libraries the TheRock stage resolved,
-# plus what a container needs: no tests, a portable CPU build, the pinned llama.cpp instead of a FetchContent download,
-# and both engine paths (STRATA_BUILD_DSV41=ON; the vendored cmake/strata_dsv41.cmake defines the DeepSeek targets).
+# plus what a container needs: no tests, a portable CPU build, and both engine paths (STRATA_BUILD_DSV41=ON; the
+# vendored engine/cmake/strata_dsv41.cmake defines the DeepSeek targets).  -S points at the tree's engine/ source root.
 #
 # Do NOT add -DSTRATA_PREFILL_MMQ=ON or -DSTRATA_ENABLE_HIP=ON: the first is fatal without STRATA_ENABLE_HIP, the second
 # is the wave32 backend and is refused beside gfx906.
@@ -269,6 +255,10 @@ RUN set -eux; \
 #     "The CMAKE_C_COMPILER is set to a C++ compiler".
 #   * GPU_TARGETS must name gfx906.  Without it hip-config runs amdgpu-arch, which cannot detect a card inside a build
 #     container ("no ROCm-capable device is detected"), and quietly falls back to a default architecture.
+#   * STRATA_BUILD_INKLING2 (and its alias STRATA_BUILD_INKLING) must be OFF: the inkling2 subproject enables the CUDA
+#     language and asks for nvcc whenever STRATA_ENABLE_CUDA is on, and the gfx906 backend turns that on (it compiles the
+#     CUDA sources as HIP).  Upstream builds it on NVIDIA only; this image serves the Qwen and DeepSeek engines, and
+#     nothing in the tree links strata_inkling_core.
 # HIP_PLATFORM / HIPCXX / HIP_PATH / HIP_DEVICE_LIB_PATH are the environment hipcc and the HIP CMake package read; they
 # are set the way strata/docs/AMD_HIP.md and TheRock's own instructions set them.
 RUN set -eu; \
@@ -282,17 +272,18 @@ RUN set -eu; \
            HIP_DEVICE_LIB_PATH="$STRATA_ROCM_DEVICE_LIBS" \
            ROCM_PATH="$ROCM_ROOT" \
            PATH="$STRATA_HIP_LLVM_BIN:$ROCM_ROOT/bin:$PATH"; \
-    if ! cmake -S /src/strata -B /build -G Ninja \
+    if ! cmake -S /src/strata/engine -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DSTRATA_HIP_GFX906=ON \
         -DSTRATA_ENABLE_HIP=OFF \
         -DSTRATA_BUILD_DSV41=ON \
+        -DSTRATA_BUILD_INKLING=OFF \
+        -DSTRATA_BUILD_INKLING2=OFF \
         -DCMAKE_HIP_ARCHITECTURES=gfx906 \
         -DGPU_TARGETS=gfx906 \
         -DAMDGPU_TARGETS=gfx906 \
         -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_PORTABLE="${STRATA_PORTABLE}" \
-        -DSTRATA_GGML_DIR=/opt/llama.cpp \
         -DCMAKE_C_COMPILER="$STRATA_HIP_C_COMPILER" \
         -DCMAKE_CXX_COMPILER="$STRATA_HIP_COMPILER" \
         -DCMAKE_HIP_COMPILER="$STRATA_HIP_COMPILER" \
@@ -375,7 +366,7 @@ RUN set -eu; \
 FROM ${BASE_IMAGE} AS runtime
 
 ARG ROCM_ROOT=/opt/rocm
-ARG STRATA_VERSION=0.1.61   # the project() version in the repository, for the image label only
+ARG STRATA_VERSION=0.1.77   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
 
 LABEL org.opencontainers.image.title="Strata (AMD gfx906)" \
       org.opencontainers.image.description="Strata inference engine built for AMD gfx906 (MI50/MI60/Radeon VII, wave64) on ROCm from TheRock, with the OpenAI/Anthropic-compatible server" \
@@ -437,7 +428,7 @@ RUN set -eux; \
     cat "$ROCM_ROOT/.strata-rocm-info"
 
 # The server's Python dependencies, in their own venv (the base image's python3 is not touched).
-COPY strata/requirements.txt /opt/strata/requirements.txt
+COPY strata/terminal/requirements.txt /opt/strata/requirements.txt
 RUN set -eux; \
     python3 -m venv /opt/strata/venv; \
     /opt/strata/venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel; \
@@ -446,23 +437,20 @@ RUN set -eux; \
 # The parts of the tree the server and the model tools read at run time.  serve/server.py resolves ROOT as
 # <its parent>, so this layout must stay /opt/strata/serve/...
 WORKDIR /opt/strata
-COPY strata/serve/ /opt/strata/serve/
+COPY strata/terminal/serve/ /opt/strata/serve/
 # The DeepSeek engine's server: v0.2.13's serve/ package, which still carries the DeepSeek code paths (the family
 # switch, DSML tool calls, its picture tower).  Upstream removed them in v0.2.14; the entrypoint starts this package
 # for a DeepSeek model instead of /opt/strata/serve.  The modules are renamed to serve_ds41.* so both packages can be
 # imported from /opt/strata without touching this image's own serve/.
 COPY gfx906-patches/serve-ds41/serve_ds41 /opt/strata/serve_ds41
-COPY strata/strata_control/ /opt/strata/strata_control/
-COPY strata/strata_cli/ /opt/strata/strata_cli/
-COPY strata/tools/ /opt/strata/tools/
+COPY strata/terminal/strata_control/ /opt/strata/strata_control/
+COPY strata/terminal/strata_cli/ /opt/strata/strata_cli/
+COPY strata/terminal/tools/ /opt/strata/tools/
 # the vendored DeepSeek engine's tools (the packer, its smoke test and tune): installed into the build tree by
 # apply-source-patches.sh, so they come from the builder stage rather than from this context
-COPY --from=builder /src/strata/tools/dsv41 /opt/strata/tools/dsv41
-COPY strata/data/ /opt/strata/data/
+COPY --from=builder /src/strata/terminal/tools/dsv41 /opt/strata/tools/dsv41
+COPY strata/terminal/data/ /opt/strata/data/
 COPY strata/docs/MANAGEMENT_PROTOCOL.md /opt/strata/docs/MANAGEMENT_PROTOCOL.md
-
-# gguf-py (the GGUF reader tools/iq_pack.py needs), from the same pinned llama.cpp the engine was built against.
-COPY --from=builder /opt/llama.cpp/gguf-py /opt/strata/gguf-py
 
 # The engine: the hand-built binary, and strata-device beside it (serve/server.py finds the card with it, and a card
 # this build cannot run is reported by name instead of failing at the first kernel launch).
@@ -493,7 +481,6 @@ ENV STRATA_APP=/opt/strata \
     STRATA_ENGINE_DS41=/opt/strata/engine/strata-dsv41 \
     STRATA_ROCM_PATH=${ROCM_ROOT} \
     STRATA_ROCM_LIB=${ROCM_ROOT}/lib \
-    STRATA_GGUF_PY=/opt/strata/gguf-py \
     STRATA_IN_DOCKER=1 \
     ROCM_PATH=${ROCM_ROOT} \
     HIP_PATH=${ROCM_ROOT} \

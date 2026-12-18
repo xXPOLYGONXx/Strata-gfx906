@@ -1,6 +1,6 @@
 # Strata on AMD gfx906 — build and run
 
-A container image of [Strata](../strata/README.md) — **0.2.15**, engine 0.1.61 — for the wave64 AMD cards — **Instinct MI50 /
+A container image of [Strata](../strata/README.md) — **0.2.29**, engine 0.1.77 — for the wave64 AMD cards — **Instinct MI50 /
 MI60, Radeon Pro VII, Radeon VII** (gfx906) — with both engines, the OpenAI/Anthropic-compatible server and the model
 tools in it:
 
@@ -11,7 +11,7 @@ strata-dsv41    the DeepSeek engine  a DeepSeek-V4.1-Flash GGUF, packed by tools
 
 Upstream removed the DeepSeek engine from the source tree in v0.2.14 ("DeepSeek out" 1/7..7/7), so this container
 carries the last tree that had it — v0.2.13's `src/dsv41`, its tools and its server package — inside `gfx906-patches`.
-The Qwen engine is built from the 0.2.15 sources as they are. That split is the one thing to know about this folder; the
+The Qwen engine is built from the 0.2.29 sources as they are. That split is the one thing to know about this folder; the
 rest of the guide is the same for both families, and [REFERENCE.md](REFERENCE.md) explains the vendoring in detail.
 
 You do not choose the engine: the model's own GGUF metadata decides (`general.architecture`), the container reads it
@@ -34,15 +34,18 @@ what the build is verified to do, what to do when a step fails — is in **[REFE
 | `generate-run-config.py` | reads the model's GGUF, picks the engine and writes that engine's run config |
 | `container-healthcheck.sh` | the image health check: `GET /v1/models` with the API key |
 | `verify-container-files.sh` | checks everything in this folder that can be checked without Docker and without a GPU |
+| `gpu-performance-mode.sh` | reads (and with `sudo --set`, forces) the DPM performance level of every AMD card — the clocks are the first thing to check when decode is slow |
+| `bench-gfx906.sh` | one command to re-measure a model (`flash-next` or `qwen4`): prints the clocks, starts one container, sends a fixed request sequence, prints each response's own timings |
+| `bench-hbm.sh` | one card's achievable HBM read bandwidth (GB/s), with sclk/mclk sampled while it runs — the number that says whether decode is waiting on memory |
 | `added-source-files/` | new source files this container adds to the tree: the vendored DeepSeek engine (`src/dsv41`, `tools/dsv41`, its headers), its CMake module, and `include/strata/dsv41/hip_gfx906.h` |
-| `serve-ds41/` | the DeepSeek engine's server package: v0.2.13's `serve/`, renamed `serve_ds41` — 0.2.15's own server no longer carries the DeepSeek code paths |
+| `serve-ds41/` | the DeepSeek engine's server package: v0.2.13's `serve/`, renamed `serve_ds41` — 0.2.29's own server no longer carries the DeepSeek code paths |
 | `patches/` | changes to existing sources, carried as patch files and never as edits — see [patches/README.md](patches/README.md) |
 | `patches/optional/` | reviewed patches that are **not** applied by default |
 | `gfx906-performance-notes.md` | what other gfx906 projects do for these cards, and which switches this container turns on |
 | `REFERENCE.md` | the detail behind every step below |
 
 The Strata sources are not in this folder: they are the repository's **`strata/` git submodule**, pinned to an upstream
-release tag (`v0.2.15`, engine 0.1.61). The tree is a plain upstream checkout — not one file in it is edited — and the
+release tag (`v0.2.29`, engine 0.1.77). The tree is a plain upstream checkout — not one file in it is edited — and the
 image is built from it as it is. This folder's own changes live in `patches/` (a change to an existing file) and
 `added-source-files/` (a new file), which `apply-source-patches.sh` puts into a copy of the tree before CMake runs. A
 rebuild therefore always produces the pinned sources plus this folder's patches, and a port to a newer Strata is a
@@ -56,7 +59,7 @@ release. The bump itself is three commands plus the patch refresh, in that same 
 | Model | Engine | Pack written by `pack` |
 | --- | --- | --- |
 | DeepSeek-V4.1-Flash | `strata-dsv41` (vendored, 0.1.59) | an index of a few MB under `/data/packs/dsv41`; the weights stay in the GGUF files |
-| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` (0.1.61) | about 1.4 GB under `/data/packs/default` |
+| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` (0.1.77) | about 1.4 GB under `/data/packs/default` |
 
 ## What you need
 
@@ -64,7 +67,8 @@ release. The bump itself is three commands plus the patch refresh, in that same 
   (`rocminfo` lists it) and `/dev/kfd` plus `/dev/dri` present.
 - **Docker** with BuildKit (`docker buildx`; the default in current Docker versions). Rootless Docker works, with one
   setting — see "Rootless Docker" in REFERENCE.md.
-- **Network** at build time: the build downloads the ROCm tarball (2.2 GiB) and clones llama.cpp at the pinned commit.
+- **Network** at build time: the build downloads the ROCm tarball (2.2 GiB) and the server's Python packages.
+  Nothing else: the tree carries its own ggml (`engine/third_party/`) and its GGUF reader.
 - **Disk**: a few GB for the build; then the model — 257-508 GB of GGUF for a DeepSeek-V4.1-Flash set (the sizes
   REFERENCE.md lists), or a 70-100 GB-class Qwen one.
 - **RAM and VRAM**: a DeepSeek set wants 64 GB of RAM and up (more means fewer experts read from disk per token) and
@@ -91,7 +95,7 @@ cd Strata-gfx906
 gfx906-patches/build-image.sh
 ```
 
-That produces `strata-gfx906:0.2.15`. It is the long step — both engines are compiled, and each HIP source file twice
+That produces `strata-gfx906:0.2.29`. It is the long step — both engines are compiled, and each HIP source file twice
 (host and gfx906 device code) — so expect tens of minutes. `docker compose build` does the same thing; `build-image.sh`
 only stages the context without `.git` first:
 
@@ -243,6 +247,23 @@ example above takes every thread on a 32-thread host), and it starts that many w
 What you get out of it depends on the cards, their links, the RAM and the storage — take your own numbers
 (REFERENCE.md, "Measuring on your hardware") rather than expecting someone else's.
 
+## The two Qwen shapes want different defaults
+
+The image reads the model's shape from its own GGUF counts (`generate-run-config.py --print-shape`):
+
+| Shape | Model | What the entrypoint does when you have not set it |
+| --- | --- | --- |
+| `flash_next` (48 layers, 512 experts) | Qwen3.8-Flash-Next | nothing changes: `KV=int8`, the two gfx906 attention switches on |
+| `q4_lite` (40 layers, 256 experts, hidden 2048, ff 512) | Qwen4-35B-A3B | `KV=fp16` and both attention switches **off** |
+
+Measured on 2x MI60 (bench-results/2026-12-09-gfx906-0.2.29): with the Flash-Next defaults a q4_lite start stalls on
+int8 KV, and its prefill is 3.5x slower with the switches on (65 against 234 tok/s). Upstream's own recipe for this
+model (`strata/docs/QWEN4_35B.md`) uses fp16 KV. A value you set yourself always wins.
+
+Qwen4-35B-A3B also needs three steps before `pack`, all of them upstream's tools: the trunk view
+(`terminal/tools/qwen4_split_gguf.py`), an engine built with `-DSTRATA_GEOMETRY=q4_lite`, and the neutral 40x256
+expert profile (`terminal/tools/qwen4_neutral_profile.py`) with `--ple-gguf` pointing at **shard 2**.
+
 ## Settings you are likely to change
 
 Every setting, with its default and what it does, is in [REFERENCE.md](REFERENCE.md#settings) — and `.env.example` has
@@ -298,16 +319,20 @@ The full table — every build failure, every start failure, and what each one m
 gfx906 is an opt-in, community-tested backend: the maintainers do not own a gfx906 card, and neither engine is tested by
 them on one. This image has been built and run on gfx906 cards, on both of its bases:
 
-- **0.2.15 (this folder)**: both engines build from a clean checkout plus the patches, and serve a model end to end —
-  the Qwen engine a Qwen set, the vendored DeepSeek engine a 508 GB DeepSeek-V4.1-Flash set — with the reasoning and
-  content split intact;
-- **0.2.7** (the previous base): the same DeepSeek set served, and the Qwen path run end to end.
+- **0.2.29 (this folder)**: built and run on a gfx906 host (4 x MI60). Both engines compile and link; the tree's own
+  gfx906 checks pass; the Qwen engine packed a 188 GB `Qwen3.8-Flash-Next-Q8_0` set and answered chat completions through
+  `/v1/chat/completions` on one card with the experts streamed from disk (three cards were busy with another workload —
+  REFERENCE.md, "What this build is verified to do", gives the configuration and the numbers with it). The DeepSeek
+  engine is compiled and linked but has not been run on this port: no DeepSeek-V4.1 GGUF here.
+- **0.2.15** (the previous base): both engines built, and served a Qwen set and a 508 GB DeepSeek-V4.1-Flash set end to
+  end, with the reasoning and content split intact.
+- **0.2.7** (the base before that): the same DeepSeek set served, and the Qwen path run end to end.
 
 How fast, and how long a start takes, is a property of the machine: the cards, how they are wired, the RAM and the
 storage. Take those numbers on your own box (REFERENCE.md, "Measuring on your hardware").
 
-What it does **not** do: EXL3 expert packs, pictures on the Qwen path, Qwen3.6, wave32 cards, and `strata launch` /
-Terminal. "[What this build is verified to do](REFERENCE.md#what-this-build-is-verified-to-do)" and
+What it does **not** do: EXL3 expert packs, pictures on the Qwen path, Qwen3.6, wave32 cards, the multi-card layer
+split on this port (untested here, not disabled), and `strata launch` / Terminal. "[What this build is verified to do](REFERENCE.md#what-this-build-is-verified-to-do)" and
 "[What is not here](REFERENCE.md#what-is-not-here)" list both sides honestly.
 
 ## Where to read more
@@ -320,4 +345,4 @@ Terminal. "[What this build is verified to do](REFERENCE.md#what-this-build-is-v
   one.
 - [strata/docs/AMD_HIP.md](../strata/docs/AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source) — the
   repository's gfx906 build recipe and switches.
-- `strata/bench/results/` — the measurements quoted above, with provenance.
+- `strata/docs/bench-results/` — the measurements quoted above, with provenance.

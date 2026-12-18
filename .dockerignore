@@ -1,20 +1,22 @@
 # Keep the image to the source only: everything generated is re-created on first start (inside the container or on the
 # /data volume).
 #
-# This file sits at the checkout root, not in the tree: the engine sources are the strata/ submodule and this fork's own
-# files are in gfx906-patches/, so the tree's exclusions carry its prefix.
+# This file sits at the checkout root, not in the tree: the sources are the strata/ submodule and this fork's own files
+# are in gfx906-patches/, so the tree's exclusions carry that prefix.  Careful with the names: since 0.2.16 the tree's
+# top level is app/ engine/ terminal/ docs/ tools/, so `engine` is SOURCE (the CMake project, 9 000 files) and must
+# never appear here as an exclusion.
 .git
 strata/.git
 
 # local Python environment (rebuilt in the image)
 .venv/
 strata/.venv/
+strata/terminal/.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 
-# setup.py outputs and downloads (engine, packs, models, logs)
-strata/engine/
+# setup.py outputs and downloads (packs, models, logs, the tools' scratch folders)
 strata/build/
 strata/build*/
 strata/dist/
@@ -22,14 +24,21 @@ strata/packs/
 strata/mtp/
 strata/models/
 strata/Strata-data/
-# the folders docker/entrypoint.sh creates in a mounted data/ (a link to llama.cpp, the models, the keys): never part of a
-# build (#3644)
+strata/terminal/build/
+strata/terminal/dist/
+# the folders a mounted data/ gets at run time (a link to the model, the keys, the state): never part of a build (#3644)
 strata/data/install/
 strata/data/state/
 strata/data/home/
 strata/data/Strata-data/
-strata/third_party/llama.cpp/
-strata/third_party/*.zip
+strata/terminal/data/install/
+strata/terminal/data/state/
+strata/terminal/data/home/
+# an engine's own build dir, if someone built in-tree
+strata/engine/build/
+strata/engine/build*/
+strata/engine/third_party/llama.cpp/
+strata/engine/third_party/*.zip
 *.done
 *.log
 strata-*.json

@@ -2,6 +2,8 @@
 
 The image in `gfx906-patches` is built from a clean copy of the Strata tree, the repository's `strata/` submodule.
 Nothing in that tree is edited by hand, so an image can always be rebuilt against whatever release the submodule pins.
+Four patches carry this port onto 0.2.29 (engine 0.1.77); three of them came out of a real build, one gfx906 failure at a
+time.
 Any change this container needs — or any local experiment someone wants to try — lives here as a patch file, and a new
 file lives in `added-source-files/`.
 
@@ -21,12 +23,14 @@ patches/optional/**              ignored
 
 | Patch | Backend | What it does |
 | --- | --- | --- |
-| `0001-both-gfx906-compat-missing-mappings.patch` | both | 15 CUDA-to-HIP mappings the gfx906 compat layer is missing (`cudaDeviceGetStreamPriorityRange` and `cudaStreamCreateWithPriority` of the DFlash2 drafter, the 4-bit expert fill's error codes, an occupancy query, function and pointer attributes, a graph flag). **Required**: without it `ninja strata` stops on `src/core/dflash2.cpp`. |
+| `0001-both-gfx906-compat-missing-mappings.patch` | both | the `cuda*`→HIP mappings the compat layer is missing: the 4-bit expert fill's error codes, an occupancy query, function and pointer attributes, a graph flag, `cudaMemset2DAsync` (session.cpp) and the P2P pair of the multi-card probe. **Required**: without it the engine targets stop on an unmapped name. Refreshed for 0.2.29 - each name was a real build failure, in the order the build stopped. |
 | `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on, as upstream's own dsv41 block did. |
+| `0003-both-gfx906-hip-runtime-include.patch` | both | `-include cuda_runtime.h` for every HIP translation unit, which is what nvcc does for CUDA. Without it `engine/src/kernels/cuda/qsa.cu` stops in `kv_fp8.hpp` (`unknown type name '__forceinline__'`, then a `uint8_t` cascade): those headers are included before the .cu file's own runtime include. |
+| `0004-both-gfx906-hybrid-group-fallbacks.patch` | both | a gfx906 build takes the wave32 HIP fallbacks of the batched verify window instead of the NVIDIA-only group entry points (`kv_append_q8_groups`, `native_qsa_indexer_append_groups`, `gdn_step_norm_groups_deferred`, `gdn_deferred_flush` are defined under `#if !defined(__HIPCC__)` while their callers were not): the calls compiled and the link stopped on undefined symbols. Compile-only decision - wave64 correctness of those four is unmeasured. |
 
-The gfx906 backend itself is part of the upstream tree (`strata/CMakeLists.txt` builds the CUDA targets through
-`strata/include/strata/platform/hip_compat/` when `-DSTRATA_HIP_GFX906=ON`, and `strata/docs/AMD_HIP.md` documents the
-gfx906 switches), so it needs no patch.
+The gfx906 backend itself is part of the upstream tree (`strata/engine/CMakeLists.txt` builds the CUDA targets through
+`strata/engine/include/strata/platform/hip_compat/` when `-DSTRATA_HIP_GFX906=ON`, and `strata/docs/AMD_HIP.md`
+documents the gfx906 switches), so it needs no patch.
 
 ## The DeepSeek engine is vendored, not patched
 
@@ -42,7 +46,7 @@ This container still serves DeepSeek-V4.1-Flash on gfx906 cards, so it carries t
 | `added-source-files/include/strata/dsv41/` | its headers, `hip_extra.h` (its compat mappings) and `hip_gfx906.h` (the few names only this engine uses) |
 | `added-source-files/tools/dsv41/` | the packer (`pack_gguf.py`) and its helpers.  The lab scripts beside it (`ista_intake.py` and friends) keep upstream's own hardcoded paths — they are the maintainers' intake tools, nothing the container runs uses them |
 | `added-source-files/cmake/strata_dsv41.cmake` | the target definitions, called by patch `0002` |
-| `serve-ds41/serve_ds41/` | v0.2.13's `serve/` package (renamed `serve_ds41`): the DeepSeek family switch, DSML tool calls and its picture tower, which 0.2.15's server no longer has |
+| `serve-ds41/serve_ds41/` | v0.2.13's `serve/` package (renamed `serve_ds41`): the DeepSeek family switch, DSML tool calls and its picture tower, which 0.2.29's server no longer has |
 
 The engine's gfx906 changes used to be patches `0003`-`0006` against the 0.2.7 tree. They are now part of the vendored
 copy because the code is ours to ship: the same guards (`#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)`
@@ -109,8 +113,8 @@ The tree is the `strata/` submodule, so a new Strata is a new commit for it and 
 ### What is pinned, and how to see it
 
 ```sh
-git submodule status              # " c7757280… strata (v0.2.15)" - the pointer and the tag it lands on
-git -C strata describe --tags     # v0.2.15
+git submodule status              # " 3f72fa282… strata (v0.2.29)" - the pointer and the tag it lands on
+git -C strata describe --tags     # v0.2.29
 git -C strata status --porcelain  # nothing: the tree IS that tag, not a modified copy of it
 ```
 
@@ -121,11 +125,11 @@ change on a bump.
 
 ```sh
 git -C strata fetch --tags
-git -C strata checkout v0.2.29                  # the tag you want; a detached HEAD is expected here
-git -C strata diff --stat v0.2.15..v0.2.29 | tail -3     # what upstream actually changed
+git -C strata checkout v0.2.30                  # the tag you want; a detached HEAD is expected here
+git -C strata diff --stat v0.2.29..v0.2.30 | tail -3     # what upstream actually changed
 gfx906-patches/verify-container-files.sh                  # does the patch set still apply?
 git add strata
-git commit -m "[gfx906] strata v0.2.29"
+git commit -m "[gfx906] strata v0.2.30"
 ```
 
 `git -C strata` runs the submodule's git, so none of this needs a `cd`, and pinning to a tag rather than a branch is
@@ -139,9 +143,9 @@ the image labels claiming the old release:
 
 | Where | What |
 | --- | --- |
-| `build-image.sh` | `TAG=${TAG:-0.2.15}`, the image tag a plain build produces |
-| `docker-compose.yml` | `image: ${STRATA_IMAGE:-strata-gfx906:0.2.15}` |
-| `Dockerfile` | `ARG STRATA_VERSION=0.1.61`, the image label - the tree's own `project()` version |
+| `build-image.sh` | `TAG=${TAG:-0.2.29}`, the image tag a plain build produces |
+| `docker-compose.yml` | `image: ${STRATA_IMAGE:-strata-gfx906:0.2.29}` |
+| `Dockerfile` | `ARG STRATA_VERSION=0.1.77`, the image label - the tree's own `project()` version |
 | `README.md`, `REFERENCE.md` | the release and engine numbers in the text, and the evidence under "What this build is verified to do", which is a measurement of one specific build |
 
 ### When a patch no longer applies

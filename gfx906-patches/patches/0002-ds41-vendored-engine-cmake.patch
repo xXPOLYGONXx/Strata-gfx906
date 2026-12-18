@@ -3,25 +3,30 @@
 #
 # Upstream removed src/dsv41, tools/dsv41 and their CMake targets in v0.2.14 ("DeepSeek out" 1/7..7/7), because the
 # engine ships as a signed package for Strata 0.2.13 and earlier.  This container still serves DeepSeek-V4.1-Flash on
-# the MI50s, so the engine is vendored: added-source-files/src/dsv41 and added-source-files/tools/dsv41 (v0.2.13's
-# tree, MIT, projected from Project Maya's maya-ds4), plus added-source-files/cmake/strata_dsv41.cmake.
+# the MI50s, so the engine is vendored: added-source-files/engine/src/dsv41 and added-source-files/terminal/tools/dsv41 (v0.2.13's
+# tree, MIT, projected from Project Maya's maya-ds4), plus added-source-files/engine/cmake/strata_dsv41.cmake.
 #
 # Two hunks, both in the build:
-#   * CMakeLists.txt calls the vendored module once the gfx906 backend has set up CUDA::cudart / CUDA::cublas, its
-#     include directories and strata_prefill (the engine links all three).  The call is skipped when the module is not
+#   * engine/CMakeLists.txt calls the vendored module once the gfx906 backend has set up CUDA::cudart / CUDA::cublas,
+#     its include directories and strata_prefill (the engine links all three).  The call is skipped when the module is not
 #     there, so a tree without this container applies nothing and builds the Qwen engine only.
-#   * cmake/strata_ggml.cmake builds ggml-cpu with BMI2 OFF when STRATA_BUILD_DSV41 is on: ggml's IQ1_S / IQ1_M dots
+#   * engine/cmake/strata_ggml.cmake builds ggml-cpu with BMI2 OFF when STRATA_BUILD_DSV41 is on: ggml's IQ1_S / IQ1_M dots
 #     use _pdep_u64, which AMD Zen 1/2 run in microcode.  Upstream's dsv41 block did the same, and it went out with
 #     the engine.
 #
+# Refreshed for 0.2.29 (engine 0.1.77): the top level moved into engine/ terminal/ app/ for 0.2.16, so both hunks moved
+# with it; the call still sits right after strata_hip_gfx906_sources(), which is where the gfx906 targets exist.
+#
 # The engine's own gfx906 changes (no WMMA, no cuda_bf16.h, no __ldcv) are baked into the vendored copy:
-# added-source-files/src/dsv41/GFX906-CHANGES.md lists them; they are what patches 0003-0006 were against 0.2.7's tree.
+# added-source-files/engine/src/dsv41/GFX906-CHANGES.md lists them; they are what patches 0003-0006 were against 0.2.7's tree.
 #
 # --- the patch -----------------------------------------------------------------------------------------------
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -791,6 +791,14 @@
- # ---- HIP gfx906: every CUDA source of the tree (and the ggml-cuda MMQ sources) is compiled as HIP ----
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 7b3070346..96e28bdbd 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -1006,6 +1006,14 @@ endif()
+ # ---- HIP gfx906: every CUDA source of the tree is compiled as HIP ----
  strata_hip_gfx906_sources()
  
 +# ---- gfx906-patches: the vendored DeepSeek-V4.1 engine (strata-dsv41) ----
@@ -35,9 +40,11 @@
  # ---- strata-split: the opt-in engine that splits every layer across 2-4 NVIDIA cards (src/split, from sFNX, MIT, John Fink) ----
  # OFF by default, Linux + CUDA or HIP only, no other target depends on it; see src/split/CMakeLists.txt and docs/SPLIT_ENGINE.md.
  option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, host-memory exchange (Linux, CUDA or HIP gfx1201, 2-4 cards)" OFF)
---- a/cmake/strata_ggml.cmake
-+++ b/cmake/strata_ggml.cmake
-@@ -34,6 +34,12 @@
+diff --git a/engine/cmake/strata_ggml.cmake b/engine/cmake/strata_ggml.cmake
+index 15d2213e5..ffecb4473 100644
+--- a/engine/cmake/strata_ggml.cmake
++++ b/engine/cmake/strata_ggml.cmake
+@@ -41,6 +41,12 @@ macro(strata_ggml_configure_root)
      foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
        set(${_f} ON CACHE BOOL "" FORCE)
      endforeach()

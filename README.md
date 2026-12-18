@@ -16,8 +16,8 @@ set, and the diff between two such ports is a handful of files instead of the wh
 
 ## What was changed
 
-- **The Qwen backend was upgraded to Strata 0.2.15** (engine `0.1.61`, `qwen4exp`) and is built for gfx906 from the
-  upstream sources as they are, with the handful of missing CUDA→HIP mappings carried as a patch.
+- **The Qwen backend is Strata 0.2.29** (engine `0.1.77`, `qwen4exp`) and is built for gfx906 from the upstream sources
+  as they are, with the missing CUDA→HIP mappings and two build fixes carried as patches.
 - **The DeepSeek backend was ported to gfx906 as well, and is carried at version 0.2.13** — the last upstream release
   that still contained it. Upstream removed the DeepSeek engine from the tree in v0.2.14, so this fork vendors v0.2.13's
   `src/dsv41` engine (0.1.59), its `tools/dsv41` packer and its server package into `gfx906-patches/`, wires it back

@@ -14,7 +14,7 @@ set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SECS=${1:-30}
 CARD=${2:-0}
-BUILDER=${BUILDER:-strata-build:0.2.29}
+BUILDER=${BUILDER:-strata-build:0.2.34}
 ARCH=${HIP_ARCH:-gfx906}
 if command -v docker >/dev/null 2>&1; then E=docker; elif command -v podman >/dev/null 2>&1; then E=podman;
 else echo "[X] neither docker nor podman" >&2; exit 1; fi

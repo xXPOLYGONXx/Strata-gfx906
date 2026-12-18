@@ -64,7 +64,7 @@ services:
         STRATA_PORTABLE: ${STRATA_PORTABLE:-ON}
         STRATA_BUILD_JOBS: ${STRATA_BUILD_JOBS:-}
         STRATA_CMAKE_ARGS: ${STRATA_CMAKE_ARGS:-}
-    image: ${STRATA_IMAGE:-strata-gfx906:0.2.29}
+    image: ${STRATA_IMAGE:-strata-gfx906:0.2.34}
     container_name: ${STRATA_CONTAINER_NAME:-strata-gfx906}
     # on-failure:3, not unless-stopped: a crash (the engine killed by the OOM killer, say) gets three restarts, and a
     # CONFIGURATION error (no model, several models, a model the pack does not match) stops after three instead of

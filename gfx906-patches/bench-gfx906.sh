@@ -12,7 +12,7 @@
 #
 # Nothing here needs root.  Forcing the clocks does:  sudo gfx906-patches/gpu-performance-mode.sh --set
 #
-# Overridable: IMAGE (strata-gfx906:0.2.29), CONTAINER_ENGINE (docker, else podman), MODELS_DIR, DOWNLOADS_DIR,
+# Overridable: IMAGE (strata-gfx906:0.2.34), CONTAINER_ENGINE (docker, else podman), MODELS_DIR, DOWNLOADS_DIR,
 # DATA_DIR, Q4_ENGINE (a -DSTRATA_GEOMETRY=q4_lite build of strata), READY_TIMEOUT (600), REQ_TIMEOUT (90).
 set -eu
 
@@ -22,7 +22,7 @@ PRESET=${1:-flash-next}
 KEEP=0
 [ "${2:-}" = "--keep" ] && KEEP=1
 
-IMAGE=${IMAGE:-strata-gfx906:0.2.29}
+IMAGE=${IMAGE:-strata-gfx906:0.2.34}
 MODELS_DIR=${MODELS_DIR:-$HOME/models}
 DOWNLOADS_DIR=${DOWNLOADS_DIR:-$HOME/Downloads}
 DATA_DIR=${DATA_DIR:-$HOME/strata-bench}

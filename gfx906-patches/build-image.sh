@@ -8,7 +8,7 @@
 #
 # The submodule must be there: git submodule update --init strata
 #
-#   gfx906-patches/build-image.sh                       # image strata-gfx906:0.2.29
+#   gfx906-patches/build-image.sh                       # image strata-gfx906:0.2.34
 #   IMAGE=strata-gfx906 TAG=dev gfx906-patches/build-image.sh
 #   gfx906-patches/build-image.sh --no-cache --build-arg STRATA_BUILD_JOBS=8
 #
@@ -20,7 +20,7 @@ set -euo pipefail
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$HERE/.." && pwd)
 IMAGE=${IMAGE:-strata-gfx906}
-TAG=${TAG:-0.2.29}
+TAG=${TAG:-0.2.34}
 
 if [ -n "${CONTAINER_ENGINE:-}" ]; then
     ENGINE=$CONTAINER_ENGINE

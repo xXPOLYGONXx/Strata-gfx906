@@ -1,6 +1,9 @@
 # backend: both (engine/src/kernels/cuda/iq_kernels.cu is the main engine's expert kernels; the ds41 engine has its own)
 # 0006 - gfx906: Q8_0 on the row-blocked grouped kernels, with the shapes and sums tuned for this card.
 #
+# Refreshed for 0.2.34 (engine 0.1.84): the same three parts on the new iq_kernels.cu (Fmt<8>/S27<8> and the s27
+# launchers are unchanged upstream; only the anchors moved, plus halo_skip_v2k gained r9700_q4_active()).
+#
 # Three parts, each measured on this fork's host (4x MI60 gfx906, native_expert_bench against
 # /models/Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf, real Q8_0 rows, 10 groups, mode 0 vs mode -1 bitwise
 # compared; "all" is the whole call: gate/up + SwiGLU + q8_1 + down):
@@ -31,10 +34,11 @@
 # regressed (it is bandwidth-bound: 572 GB/s of the 772 GB/s peak).  Parallel copy of the same kernels in the
 # tree: prefill/iq_kernels.cu is untouched here; the prompt path's kernels are a separate step.
 #
-# --- the patch -----------------------------------------------------------------------------------------------
---- a/engine/src/kernels/cuda/iq_kernels.cu	2026-12-09 18:55:23.705773580 +0100
-+++ b/engine/src/kernels/cuda/iq_kernels.cu	2026-12-09 18:51:05.000000000 +0100
-@@ -4650,8 +4650,26 @@
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index ffca5c00c..1e46ffddd 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -4844,8 +4844,26 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
                     const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X, float* gate, float* up, float* h,
                     block_q8_1* hq, float* out, long long nh) {
@@ -63,7 +67,7 @@
  }
  
  // ---- EXPDEC launch: knobs, shapes, rows per block
-@@ -7709,11 +7727,18 @@
+@@ -9172,11 +9190,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      static const bool v2k = [] {
          const char* v = std::getenv("STRATA_EXPERT_V2K");
          if (v != nullptr && v[0] != '\0') return v[0] == '1';
@@ -83,9 +87,9 @@
  #if defined(_WIN32)
          // round 0215 (Strix Halo, Windows gfx1151, UD-Q4_K_XL, DFlash2 serve, 16 request pairs): window time -4.0 % (16 of 16 pairs faster,
          // mean x1.040, range x1.020-1.056, the same window and token count in every pair); STRATA_EXPERT_V2K=0 turns it off
-@@ -7731,9 +7756,17 @@
+@@ -9194,9 +9219,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
-     const bool halo_skip_v2k = strata::core::halo_q4_fast() && std::getenv("STRATA_EXPERT_V2K") == nullptr;
+     const bool halo_skip_v2k = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active()) && std::getenv("STRATA_EXPERT_V2K") == nullptr;
      const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
 -    if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
 +    if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 8) &&
@@ -103,7 +107,7 @@
          const long long nh = (long long) cap_entries * L.n_ff;
  #define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
          if (q36geo) {
-@@ -7749,6 +7782,7 @@
+@@ -9212,6 +9245,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
          else if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
          else if (L.gu_type == 12) STRATA_V2K(12, 8);
          else if (L.d_type == 7) STRATA_V2K(13, 7);

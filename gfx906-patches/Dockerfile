@@ -54,7 +54,7 @@
 #   ROCM_TARBALL        the file name under ROCM_BASE_URL                  therock-dist-linux-gfx906-<version>.tar.gz
 #   ROCM_TARBALL_URL    the whole URL; overrides the three above (a mirror, a file server, an older release)
 #   ROCM_TARBALL_SHA256 sha256 of the tarball; optional, and the build says when it was not checked
-#   STRATA_VERSION      the engine's project() version, for the image label   0.1.77
+#   STRATA_VERSION      the engine's project() version, for the image label   0.1.84
 #   STRATA_PORTABLE     ON: one binary for older CPUs (AVX2 floor), like the community MI50 build
 #   STRATA_BUILD_JOBS   parallel compile jobs                              the builder's CPU count
 #   STRATA_CMAKE_ARGS   extra CMake flags, as one string (appended to the configure line)
@@ -366,7 +366,7 @@ RUN set -eu; \
 FROM ${BASE_IMAGE} AS runtime
 
 ARG ROCM_ROOT=/opt/rocm
-ARG STRATA_VERSION=0.1.77   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
+ARG STRATA_VERSION=0.1.84   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
 
 LABEL org.opencontainers.image.title="Strata (AMD gfx906)" \
       org.opencontainers.image.description="Strata inference engine built for AMD gfx906 (MI50/MI60/Radeon VII, wave64) on ROCm from TheRock, with the OpenAI/Anthropic-compatible server" \

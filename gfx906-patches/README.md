@@ -327,6 +327,14 @@ them on one. This image has been built and run on gfx906 cards, on both of its b
   23-57 tok/s, no post-long-prompt collapse). The DeepSeek engine is compiled and linked but has not been run on this
   port: no DeepSeek-V4.1 GGUF on this host. An Inkling-2-Mini backend is being ported on the `gfx906-inkling` branch
   (its engine loads the model but does not reach READY here yet).
+- **the Inkling backend (this PR on top of 0.2.34)**: `strata-inkling` (engine 0.1.83) builds for gfx906 through its
+  multi-gen HIP backend (patch 0009) and serves `Inkling-2-Mini-UD-Q8_K_XL` end to end on one MI60: ready in 20 s,
+  1947-token prompt 106 tok/s, decode 6-9 tok/s, every bench request `stop` with real content. The first run hung at
+  the first forward pass - the backend's custom command did not pass STRATA_HIP_GFX906, so its embedded vmm.cpp took
+  the HIP VMM branch and the elastic K/V pool's hipMemMap never completed on gfx906; patch 0009 passes the define and
+  the pools stay off. Decode is the hybrid expert path's number: 22.8 GB of weights plus KV do not fully reside on a
+  32 GiB card at the engine's own budget, so part of the expert tier is read from host memory. Full residency (the
+  engine's --vram-experts-gb and the budget ordering) is the open performance question here.
 - **0.2.29** (the previous base): built and run on a gfx906 host (4 x MI60). Both engines compile and link; the tree's own
   gfx906 checks pass; the Qwen engine packed a 188 GB `Qwen3.8-Flash-Next-Q8_0` set and answered chat completions through
   `/v1/chat/completions` on one card with the experts streamed from disk (three cards were busy with another workload —

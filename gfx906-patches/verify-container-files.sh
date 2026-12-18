@@ -115,7 +115,7 @@ esac
 grep -q -- '-DSTRATA_BUILD_TESTS=OFF' "$HERE/Dockerfile" && ok "builds without the test suite" || bad "STRATA_BUILD_TESTS is not OFF"
 grep -q -- '--target strata strata-dsv41 strata-inkling strata-device' "$HERE/Dockerfile" \
     && ok "builds all three engines and the device probe" || bad "the build step does not name strata strata-dsv41 strata-inkling strata-device"
-for b in /build/strata /build/strata-dsv41 /build/strata-inkling /build/strata-device; do
+for b in /build/strata /build/strata-dsv41 /build/src/inkling2/strata-inkling /build-q4/strata /build/strata-device; do
     grep -q "test -x $b" "$HERE/Dockerfile" && ok "checks that $b exists" || bad "$b is not checked after the build"
 done
 grep -q '/build/strata-inkling /opt/strata/engine/strata-inkling' "$HERE/Dockerfile" \

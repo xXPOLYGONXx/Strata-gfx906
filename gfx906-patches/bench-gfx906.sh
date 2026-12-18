@@ -62,7 +62,7 @@ case "$PRESET" in
         PACK_DIR=${PACK_DIR:-/data/packs/qwen4-35b-q8}   # iq_pack.py over the trunk view (HANDOFF.md 6.3)
         # the shipped expert-profile.bin is 48x512 and is refused by a 40x256 pack; the neutral profile is it (6.3)
         EXPERT_PROFILE=${EXPERT_PROFILE:-/data/models/qwen4-neutral-profile.bin}
-        EXTRA=${EXTRA:---ple-gguf /downloads/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --kv fp16}
+        EXTRA=${EXTRA:---ple-gguf /models/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --kv fp16}
         [ -f "$DATA_DIR/models/Qwen4-35B-A3B-Q8_0-trunk.gguf" ] || { say "[X] no trunk view at $DATA_DIR/models/Qwen4-35B-A3B-Q8_0-trunk.gguf (qwen4_split_gguf.py writes it; HANDOFF.md 6.3)"; exit 1; }
         MOUNTS="-v $DATA_DIR/models:/data/models:ro,z"
         [ -n "${Q4_ENGINE:-}" ] && [ -x "$Q4_ENGINE" ] && MOUNTS="$MOUNTS -v $Q4_ENGINE:/opt/strata/engine/strata-q4lite:ro,z"

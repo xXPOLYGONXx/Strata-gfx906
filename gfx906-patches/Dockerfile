@@ -354,7 +354,8 @@ RUN set -eu; \
     tail -3 /build/build.log || true; \
     test -x /build/strata; \
     test -x /build/strata-dsv41; \
-    test -x /build/strata-inkling; \
+    test -x /build/src/inkling2/strata-inkling; \
+    cp /build/src/inkling2/strata-inkling /build/strata-inkling; \
     test -x /build/strata-device; \
     if LD_LIBRARY_PATH="$ROCM_ROOT/lib:$ROCM_ROOT/lib64" ldd /build/strata /build/strata-dsv41 2>/dev/null | grep 'not found'; then \
         echo "the built engine is missing shared libraries (above): the ROCm tree is incomplete" >&2; \
@@ -507,6 +508,7 @@ COPY strata/docs/MANAGEMENT_PROTOCOL.md /opt/strata/docs/MANAGEMENT_PROTOCOL.md
 # this build cannot run is reported by name instead of failing at the first kernel launch).
 COPY --from=builder /build/strata /opt/strata/engine/strata
 COPY --from=builder /build/strata-dsv41 /opt/strata/engine/strata-dsv41
+# strata-inkling is built by the src/inkling2 subproject; the build step copies it to /build/strata-inkling
 COPY --from=builder /build/strata-inkling /opt/strata/engine/strata-inkling
 COPY --from=builder /build-q4/strata /opt/strata/engine/strata-q4lite
 COPY --from=builder /build/strata-device /opt/strata/engine/strata-device

@@ -526,6 +526,29 @@ measurement, not a number to be copied — see "Measuring on your hardware" belo
 
 ## What this build is verified to do
 
+**Built and run (0.2.34, engine 0.1.84).** Same host as the 0.2.29 run below (4 x Instinct MI60 32 GiB, EPYC 7551P,
+125 GiB RAM, AlmaLinux 10, rootless podman). From tag v0.2.34 plus `apply-source-patches.sh` (patches 0001-0008) the
+image builds four binaries, 0 errors:
+
+```
+$ strata --version              -> strata 0.1.84            (flash_next geometry)
+$ strata-q4lite --version       -> strata 0.1.84            (-DSTRATA_GEOMETRY=q4_lite, for Qwen4-35B-A3B)
+$ strata-dsv41 --version        -> strata-dsv41 0.1.84 build vendored-0.1.59
+$ strata-device --list-devices  -> 4 x "AMD Instinct MI60 / MI50", 32.0 GiB each
+```
+
+Served, on the finished image (`strata-gfx906:0.2.34`), with `bench-gfx906.sh`:
+
+- **Qwen3.8-Flash-Next-Q8_0**, four cards, the 0.2.29 pack: ready in 170 s; 1864-token prompt **575.9 tok/s**, short
+  decode **44-46 tok/s**, 512-token generation `stop` with 428 chars of content. One later 1024-token request hit a
+  single HTTP error on an otherwise idle host and the identical sequence passed minutes before it; not chased.
+- **Qwen4-35B-A3B-Q8_0** (trunk view, neutral profile, `--kv fp16`, PLE from shard 2), two cards, served by the
+  image's own `strata-q4lite`: ready in **60 s** (the 0.2.29 run took ~4-11 min), 1834-token prompt **350.9 tok/s**,
+  short decode **56-57 tok/s**, and **no decode collapse after a long prompt** - the 0.2.29 run's open problem
+  (bench-results/2026-12-09-gfx906-0.2.29) did not reproduce; a 1024-token request returned 318 chars of content with
+  `stop`.
+- **DeepSeek-V4.1-Flash**: compiled and linked, not run - no DeepSeek GGUF on this host (the 0.2.15-era set is gone).
+
 **Built (0.2.29, engine 0.1.77).** Built and run on a gfx906 host — 4 x Instinct MI60 (32 GiB each), EPYC 7551P,
 125 GiB of RAM, AlmaLinux 10, rootless podman — with the toolchain this image fetches: TheRock
 `therock-dist-linux-gfx906-10.3.0a20261027`, clang 24. Three binaries compiled and linked from `strata/` at tag v0.2.29

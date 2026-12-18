@@ -320,7 +320,14 @@ The full table — every build failure, every start failure, and what each one m
 gfx906 is an opt-in, community-tested backend: the maintainers do not own a gfx906 card, and neither engine is tested by
 them on one. This image has been built and run on gfx906 cards, on both of its bases:
 
-- **0.2.29 (this folder)**: built and run on a gfx906 host (4 x MI60). Both engines compile and link; the tree's own
+- **0.2.34 (this folder)**: built and run on the same gfx906 host (4 x MI60). Both engines plus the q4_lite-geometry
+  `strata-q4lite` compile and link; the tree's own gfx906 checks pass. `Qwen3.8-Flash-Next-Q8_0` served on four cards
+  (prefill 576 tok/s on an 1864-token prompt, decode 31-46 tok/s, `stop` with real content), and `Qwen4-35B-A3B-Q8_0`
+  (trunk view) served on two cards from the image's own `strata-q4lite` (ready in 60 s, prefill 351 tok/s, decode
+  23-57 tok/s, no post-long-prompt collapse). The DeepSeek engine is compiled and linked but has not been run on this
+  port: no DeepSeek-V4.1 GGUF on this host. An Inkling-2-Mini backend is being ported on the `gfx906-inkling` branch
+  (its engine loads the model but does not reach READY here yet).
+- **0.2.29** (the previous base): built and run on a gfx906 host (4 x MI60). Both engines compile and link; the tree's own
   gfx906 checks pass; the Qwen engine packed a 188 GB `Qwen3.8-Flash-Next-Q8_0` set and answered chat completions through
   `/v1/chat/completions` on one card with the experts streamed from disk (three cards were busy with another workload —
   REFERENCE.md, "What this build is verified to do", gives the configuration and the numbers with it). The DeepSeek

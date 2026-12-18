@@ -434,8 +434,9 @@ case "$COMMAND" in
     device)     if [ $# -eq 0 ]; then set -- --list-devices; fi; exec "$APP/engine/strata-device" "$@" ;;
     engine)     exec "$ENGINE" "$@" ;;
     ds41)       exec "$ENGINE_DS41" "$@" ;;
+    inkling)    exec "$ENGINE_INKLING" "$@" ;;
     health)     exec "$APP/container-healthcheck.sh" ;;
     shell)      cmd_shell "$@" ;;
     help|-h|--help) usage ;;
-    *)          die "unknown command: $COMMAND (try: serve, prepare, pack, mtp, info, config, device, engine, ds41, health, shell, help)" ;;
+    *)          die "unknown command: $COMMAND (try: serve, prepare, pack, mtp, info, config, device, engine, ds41, inkling, health, shell, help)" ;;
 esac

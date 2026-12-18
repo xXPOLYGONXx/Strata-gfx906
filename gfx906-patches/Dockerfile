@@ -249,16 +249,17 @@ RUN set -eux; \
 # Do NOT add -DSTRATA_PREFILL_MMQ=ON or -DSTRATA_ENABLE_HIP=ON: the first is fatal without STRATA_ENABLE_HIP, the second
 # is the wave32 backend and is refused beside gfx906.
 #
+# STRATA_BUILD_INKLING/INKLING2 are ON since 0.2.34: patch 0009 skips inkling2's NVIDIA-only CUDA plug-in under
+# STRATA_HIP_GFX906 and builds its multi-gen HIP backend for gfx906 instead, the way the v0.2.21 port ran
+# strata-inkling on an MI50.  The image carries strata-inkling beside the two other engines; an Inkling-2-Mini GGUF
+# (general.architecture inkling2_loop) is served by it.
+#
 # Two details that matter on a TheRock tree and are easy to get wrong:
 #   * CMAKE_C_COMPILER must be clang, not clang++, because STRATA_NATIVE_EXPERTS (on by default) calls
 #     enable_language(C) for ggml's native expert path.  With clang++ there CMake stops with
 #     "The CMAKE_C_COMPILER is set to a C++ compiler".
 #   * GPU_TARGETS must name gfx906.  Without it hip-config runs amdgpu-arch, which cannot detect a card inside a build
 #     container ("no ROCm-capable device is detected"), and quietly falls back to a default architecture.
-#   * STRATA_BUILD_INKLING2 (and its alias STRATA_BUILD_INKLING) must be OFF: the inkling2 subproject enables the CUDA
-#     language and asks for nvcc whenever STRATA_ENABLE_CUDA is on, and the gfx906 backend turns that on (it compiles the
-#     CUDA sources as HIP).  Upstream builds it on NVIDIA only; this image serves the Qwen and DeepSeek engines, and
-#     nothing in the tree links strata_inkling_core.
 # HIP_PLATFORM / HIPCXX / HIP_PATH / HIP_DEVICE_LIB_PATH are the environment hipcc and the HIP CMake package read; they
 # are set the way strata/docs/AMD_HIP.md and TheRock's own instructions set them.
 RUN set -eu; \
@@ -277,8 +278,8 @@ RUN set -eu; \
         -DSTRATA_HIP_GFX906=ON \
         -DSTRATA_ENABLE_HIP=OFF \
         -DSTRATA_BUILD_DSV41=ON \
-        -DSTRATA_BUILD_INKLING=OFF \
-        -DSTRATA_BUILD_INKLING2=OFF \
+        -DSTRATA_BUILD_INKLING=ON \
+        -DSTRATA_BUILD_INKLING2=ON \
         -DCMAKE_HIP_ARCHITECTURES=gfx906 \
         -DGPU_TARGETS=gfx906 \
         -DAMDGPU_TARGETS=gfx906 \
@@ -329,7 +330,7 @@ RUN set -eu; \
     echo "its release script with 16)"; \
     mkdir -p /build; \
     status=0; \
-    nice -n 10 cmake --build /build --target strata strata-dsv41 strata-device -j "$jobs" > /build/build.log 2>&1 || status=$?; \
+    nice -n 10 cmake --build /build --target strata strata-dsv41 strata-inkling strata-device -j "$jobs" > /build/build.log 2>&1 || status=$?; \
     warnings=$( { grep -c 'warning:' /build/build.log || true; } 2>/dev/null ); \
     errors=$( { grep -c -E 'error:|FAILED:' /build/build.log || true; } 2>/dev/null ); \
     echo "======= build summary: ${warnings:-0} warning line(s), ${errors:-0} error line(s), exit $status ======="; \
@@ -353,6 +354,7 @@ RUN set -eu; \
     tail -3 /build/build.log || true; \
     test -x /build/strata; \
     test -x /build/strata-dsv41; \
+    test -x /build/strata-inkling; \
     test -x /build/strata-device; \
     if LD_LIBRARY_PATH="$ROCM_ROOT/lib:$ROCM_ROOT/lib64" ldd /build/strata /build/strata-dsv41 2>/dev/null | grep 'not found'; then \
         echo "the built engine is missing shared libraries (above): the ROCm tree is incomplete" >&2; \
@@ -456,6 +458,7 @@ COPY strata/docs/MANAGEMENT_PROTOCOL.md /opt/strata/docs/MANAGEMENT_PROTOCOL.md
 # this build cannot run is reported by name instead of failing at the first kernel launch).
 COPY --from=builder /build/strata /opt/strata/engine/strata
 COPY --from=builder /build/strata-dsv41 /opt/strata/engine/strata-dsv41
+COPY --from=builder /build/strata-inkling /opt/strata/engine/strata-inkling
 COPY --from=builder /build/strata-device /opt/strata/engine/strata-device
 
 COPY gfx906-patches/container-entrypoint.sh /opt/strata/container-entrypoint.sh
@@ -479,6 +482,7 @@ RUN set -eux; \
 ENV STRATA_APP=/opt/strata \
     STRATA_ENGINE=/opt/strata/engine/strata \
     STRATA_ENGINE_DS41=/opt/strata/engine/strata-dsv41 \
+    STRATA_ENGINE_INKLING=/opt/strata/engine/strata-inkling \
     STRATA_ROCM_PATH=${ROCM_ROOT} \
     STRATA_ROCM_LIB=${ROCM_ROOT}/lib \
     STRATA_IN_DOCKER=1 \

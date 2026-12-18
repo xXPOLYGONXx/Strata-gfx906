@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """generate-run-config.py - write the Strata engine run config for the gfx906 container, for either engine.
 
-This image carries both of Strata's engines:
+This image carries all three of Strata's engines:
 
     strata          the Qwen path      (a Qwen GGUF, packed by tools/iq_pack.py)
     strata-dsv41    the DeepSeek path  (a DeepSeek-V4.1 GGUF, packed by tools/dsv41/pack_gguf.py)
+    strata-inkling  the Inkling path   (an Inkling-2-Mini GGUF, read natively - no pack)
 
 One binary runs one model, and which one is not a guess: the GGUF's own metadata says so (`general.architecture` -
-`deepseek41` is DeepSeek-V4.1-Flash, anything else is served by the Qwen engine).  This script reads that, then writes
-the run config serve/server.py needs for it: the engine binary, its arguments, the pack, the tokenizer, the cards and
-the port.
+`deepseek41` is DeepSeek-V4.1-Flash, `inkling2_loop`/`inkling2` is Inkling-2-Mini, anything else is served by the
+Qwen engine).  This script reads that, then writes the run config serve/server.py needs for it: the engine binary,
+its arguments, the pack, the tokenizer, the cards and the port.
 
-  python3 generate-run-config.py --out /data/config/strata.json      # or .../strata-dsv41.json
+  python3 generate-run-config.py --out /data/config/strata.json      # or .../strata-dsv41.json, .../strata-inkling.json
   python3 generate-run-config.py --print                            # the same JSON on stdout, nothing written
   python3 generate-run-config.py --print-model                      # the shard 1 `pack` hands to the packer
-  python3 generate-run-config.py --print-family                      # "qwen" or "ds41": which packer, which config file
+  python3 generate-run-config.py --print-family                      # "qwen", "ds41" or "inkling": which engine runs
   python3 generate-run-config.py --print-config-path                 # the run config this model needs
   python3 generate-run-config.py --print-shape                       # flash_next | q4_lite | unknown: the geometry it needs
 
@@ -34,6 +35,7 @@ from pathlib import Path
 APP = os.environ.get("STRATA_APP", "/opt/strata")
 ENGINE_QWEN = os.environ.get("STRATA_ENGINE", os.path.join(APP, "engine", "strata"))
 ENGINE_DS41 = os.environ.get("STRATA_ENGINE_DS41", os.path.join(APP, "engine", "strata-dsv41"))
+ENGINE_INKLING = os.environ.get("STRATA_ENGINE_INKLING", os.path.join(APP, "engine", "strata-inkling"))
 ROCM_LIB = os.environ.get("STRATA_ROCM_LIB", "/opt/rocm/lib")
 
 DEFAULT_MODEL_DIR = "/models"
@@ -189,7 +191,9 @@ def gguf_shape(path: Path) -> str:
                          f"{arch}.embedding_length", f"{arch}.expert_feed_forward_length"))
     layers, experts = m.get(f"{arch}.block_count"), m.get(f"{arch}.expert_count")
     hidden, ff = m.get(f"{arch}.embedding_length"), m.get(f"{arch}.expert_feed_forward_length")
-    if arch == "qwen4exp" and (layers, experts, hidden, ff) == (40, 256, 2048, 512):
+    # 40 layers in the trunk view qwen4_split_gguf.py writes; the full GGUF counts its MTP layer too (blk.40),
+    # so its block_count is 41.  Both are Qwen4-35B-A3B.
+    if arch == "qwen4exp" and layers in (40, 41) and (experts, hidden, ff) == (256, 2048, 512):
         return "q4_lite"
     if arch == "qwen4exp" and layers == 48 and experts == 512:
         return "flash_next"
@@ -275,19 +279,24 @@ def pick_model() -> Path:
 
 
 def family_of(shard1: Path) -> str:
-    """The engine this model needs: "ds41" for a DeepSeek-V4.1 GGUF, "qwen" for everything the Qwen engine runs."""
+    """The engine this model needs: "ds41" for a DeepSeek-V4.1 GGUF, "inkling" for an Inkling-2-Mini GGUF, "qwen"
+    for everything the Qwen engine runs."""
     forced = env_str("FAMILY").lower()
     if forced in ("auto", "detect"):     # the compose file's default: decide from the GGUF itself
         forced = ""
     if forced in ("ds41", "deepseek", "deepseek41"):
         return "ds41"
+    if forced in ("inkling", "inkling2", "inkling2_loop"):
+        return "inkling"
     if forced in ("qwen", "qwen4exp"):
         return "qwen"
     if forced:
-        fail(f'FAMILY must be auto, qwen or ds41, not {forced!r}')
+        fail(f'FAMILY must be auto, qwen, ds41 or inkling, not {forced!r}')
     arch = gguf_architecture(shard1)
     if arch == "deepseek41":
         return "ds41"
+    if arch in ("inkling2_loop", "inkling2"):
+        return "inkling"
     if arch:
         print(f"[config] GGUF architecture {arch!r}: the Qwen engine", file=sys.stderr, flush=True)
     else:
@@ -308,7 +317,7 @@ def model_name(shard1: Path, default: str) -> str:
 def config_path(family: str) -> Path:
     """One run config per engine: swapping the model's family then does not need STRATA_CONFIG_RESET."""
     data = Path(os.environ.get("STRATA_DATA_DIR", "/data"))
-    name = "strata-dsv41.json" if family == "ds41" else "strata.json"
+    name = {"ds41": "strata-dsv41.json", "inkling": "strata-inkling.json"}.get(family, "strata.json")
     return data / "config" / name
 
 
@@ -512,10 +521,57 @@ def build_ds41(shard1: Path) -> dict:
     return cfg
 
 
+# ---------------------------------------------------------------- the Inkling engine's config
+def build_inkling(shard1: Path) -> dict:
+    """Inkling-2-Mini: strata-inkling reads the GGUF natively - there is no pack and no separate tokenizer file
+    (serve/server.py exports the tokenizer from the engine itself, `--export-tokenizer`)."""
+    name = model_name(shard1, "inkling-2-mini")
+    args: list[str] = ["--native", str(shard1)]
+    # 8192 rather than the family default's 128K: the KV of a 128K context does not fit a gfx906 card's VRAM beside
+    # the weights, and CONTEXT is the knob for it (inkling_fit.CONTEXTS: 8192..262144).
+    args += ["--max-context", env_str("CONTEXT", "8192")]
+    # no DFlash 2 sidecar in this container by default: the drafter is a dflash2.safetensors beside the model
+    args += ["--draft", env_str("DRAFT", "off")]
+    if env_str("VRAM_RESERVE_MIB"):
+        args += ["--vram-reserve-mib", env_str("VRAM_RESERVE_MIB")]
+    if env_str("CPU_THREADS"):
+        args += ["--cpu-threads", env_str("CPU_THREADS")]
+    extra = env_str("EXTRA_ARGS")
+    if extra:
+        args += shlex.split(extra)
+
+    cfg: dict = {
+        "exe": ENGINE_INKLING,
+        "args": args,
+        "cwd": APP,
+        "model_name": name,
+        # serve/inkling_kind.py routes by this (its own flags, end tokens, channel tags)
+        "arch": "inkling2_loop",
+        "log": os.path.join(env_str("LOG_DIR", DEFAULT_LOG_DIR), "strata-inkling.log"),
+        "lib_dirs": [ROCM_LIB] if Path(ROCM_LIB).is_dir() else [],
+        "host": env_str("BIND_HOST", "0.0.0.0"),
+        "port": env_int("PORT", 8080),
+        "backend": "hip",
+        "engine_ready_s": env_int("ENGINE_READY_S", 1800),
+    }
+    gpus = env_ints("GPUS")
+    if gpus:
+        cfg["gpu"] = gpus
+    parallel = env_str("PARALLEL")
+    if parallel:
+        cfg["parallel"] = env_int("PARALLEL", 1)
+    key = env_str("API_KEY")
+    if key and not env_bool("NO_API_KEY"):
+        cfg["api_key"] = key
+    if not os.path.isfile(ENGINE_INKLING):
+        fail(f"the engine {ENGINE_INKLING} is missing from this image")
+    return cfg
+
+
 def build() -> tuple[dict, str, Path]:
     shard1 = pick_model()
     family = family_of(shard1)
-    cfg = build_ds41(shard1) if family == "ds41" else build_qwen(shard1)
+    cfg = {"ds41": build_ds41, "inkling": build_inkling}.get(family, build_qwen)(shard1)
     return cfg, family, shard1
 
 
@@ -566,6 +622,8 @@ def main(argv: list[str]) -> int:
         print(f"[config] cards {cfg.get('gpu', 'every visible card')}, "
               f"context {args[args.index('--max-context') + 1]}, pack {args[args.index('--pack') + 1]}",
               file=sys.stderr, flush=True)
+        if family == "inkling":
+            print("[config] the Inkling engine reads the GGUF natively: there is no pack to make.", file=sys.stderr, flush=True)
         if family == "qwen" and "--mtp" not in args:
             print("[config] no draft layer (mtp/rt is empty): decoding works, drafting is off. `docker compose run --rm "
                   "strata mtp` prepares one.", file=sys.stderr, flush=True)

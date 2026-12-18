@@ -114,10 +114,12 @@ case "$cmake_call" in
 esac
 grep -q -- '-DSTRATA_BUILD_TESTS=OFF' "$HERE/Dockerfile" && ok "builds without the test suite" || bad "STRATA_BUILD_TESTS is not OFF"
 grep -q -- '--target strata strata-dsv41 strata-device' "$HERE/Dockerfile" \
-    && ok "builds both engines and the device probe" || bad "the build step does not name strata strata-dsv41 strata-device"
-for b in /build/strata /build/strata-dsv41 /build/strata-device; do
+    && ok "builds both engines, the q4_lite one and the device probe" || bad "the build step does not name strata strata-dsv41 strata-device"
+for b in /build/strata /build/strata-dsv41 /build-q4/strata /build/strata-device; do
     grep -q "test -x $b" "$HERE/Dockerfile" && ok "checks that $b exists" || bad "$b is not checked after the build"
 done
+grep -q '/build-q4/strata /opt/strata/engine/strata-q4lite' "$HERE/Dockerfile" \
+    && ok "the q4_lite engine reaches /opt/strata/engine" || bad "the Dockerfile does not copy strata-q4lite into the runtime"
 grep -q '/build/strata-dsv41 /opt/strata/engine/strata-dsv41' "$HERE/Dockerfile" \
     && ok "copies strata-dsv41 into the runtime image" || bad "strata-dsv41 is not copied into the runtime image"
 
@@ -303,7 +305,7 @@ fi
 section "the run config, both engines"
 root="$TMP/cfg"
 mkdir -p "$root/app/engine" "$root/data/packs/default/tokenizer" "$root/data/packs/dsv41/tokenizer" "$root/app/data" \
-         "$root/models-ds" "$root/models-qw" "$root/models-q4"
+         "$root/models-ds" "$root/models-qw" "$root/models-q4" "$root/models-q4full"
 printf '#!/bin/sh\n' > "$root/app/engine/strata";            chmod +x "$root/app/engine/strata"
 printf '#!/bin/sh\n' > "$root/app/engine/strata-dsv41";      chmod +x "$root/app/engine/strata-dsv41"
 printf 'x' > "$root/app/data/expert-profile.bin"
@@ -337,6 +339,10 @@ make(root + '/models-qw/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf', 'qwen4exp'
 make(root + '/models-q4/Qwen4-35B-A3B-Q8_0-trunk.gguf', 'qwen4exp',
      (('qwen4exp.block_count', 40), ('qwen4exp.expert_count', 256),
       ('qwen4exp.embedding_length', 2048), ('qwen4exp.expert_feed_forward_length', 512)))
+# the same model as the full GGUF: its block_count is 41 (the MTP layer counts as blk.40)
+make(root + '/models-q4full/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf', 'qwen4exp',
+     (('qwen4exp.block_count', 41), ('qwen4exp.expert_count', 256),
+      ('qwen4exp.embedding_length', 2048), ('qwen4exp.expert_feed_forward_length', 512)))
 PY
 base="STRATA_APP=$root/app STRATA_ENGINE=$root/app/engine/strata STRATA_ENGINE_DS41=$root/app/engine/strata-dsv41 STRATA_DATA_DIR=$root/data LOG_DIR=$root/data/logs"
 
@@ -350,6 +356,8 @@ sh=$(env MODEL_DIR="$root/models-qw" $base "$PY" "$HERE/generate-run-config.py" 
 [ "$sh" = "flash_next" ] && ok "a 48x512 qwen4exp GGUF is the flash_next shape" || bad "the Flash-Next GGUF's shape is '$sh'"
 sh=$(env MODEL_DIR="$root/models-q4" $base "$PY" "$HERE/generate-run-config.py" --print-shape 2>/dev/null || true)
 [ "$sh" = "q4_lite" ] && ok "a 40x256 / 2048 / 512 qwen4exp GGUF is the q4_lite shape" || bad "the Qwen4 GGUF's shape is '$sh'"
+sh=$(env MODEL_DIR="$root/models-q4full" $base "$PY" "$HERE/generate-run-config.py" --print-shape 2>/dev/null || true)
+[ "$sh" = "q4_lite" ] && ok "the full Qwen4 GGUF (41 blocks, the MTP layer counts) is the q4_lite shape" || bad "the full Qwen4 GGUF's shape is '$sh'"
 grep -q 'q4_lite' "$HERE/container-entrypoint.sh" && grep -q 'KV=fp16' "$HERE/container-entrypoint.sh" \
     && ok "the entrypoint gives q4_lite KV=fp16 and leaves the Flash-Next defaults alone" \
     || bad "the entrypoint has no q4_lite defaults"

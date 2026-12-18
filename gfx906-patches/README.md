@@ -1,6 +1,6 @@
 # Strata on AMD gfx906 — build and run
 
-A container image of [Strata](../strata/README.md) — **0.2.29**, engine 0.1.77 — for the wave64 AMD cards — **Instinct MI50 /
+A container image of [Strata](../strata/README.md) — **0.2.34**, engine 0.1.84 — for the wave64 AMD cards — **Instinct MI50 /
 MI60, Radeon Pro VII, Radeon VII** (gfx906) — with both engines, the OpenAI/Anthropic-compatible server and the model
 tools in it:
 
@@ -11,7 +11,7 @@ strata-dsv41    the DeepSeek engine  a DeepSeek-V4.1-Flash GGUF, packed by tools
 
 Upstream removed the DeepSeek engine from the source tree in v0.2.14 ("DeepSeek out" 1/7..7/7), so this container
 carries the last tree that had it — v0.2.13's `src/dsv41`, its tools and its server package — inside `gfx906-patches`.
-The Qwen engine is built from the 0.2.29 sources as they are. That split is the one thing to know about this folder; the
+The Qwen engine is built from the 0.2.34 sources as they are. That split is the one thing to know about this folder; the
 rest of the guide is the same for both families, and [REFERENCE.md](REFERENCE.md) explains the vendoring in detail.
 
 You do not choose the engine: the model's own GGUF metadata decides (`general.architecture`), the container reads it
@@ -38,14 +38,15 @@ what the build is verified to do, what to do when a step fails — is in **[REFE
 | `bench-gfx906.sh` | one command to re-measure a model (`flash-next` or `qwen4`): prints the clocks, starts one container, sends a fixed request sequence, prints each response's own timings |
 | `bench-hbm.sh` | one card's achievable HBM read bandwidth (GB/s), with sclk/mclk sampled while it runs — the number that says whether decode is waiting on memory |
 | `added-source-files/` | new source files this container adds to the tree: the vendored DeepSeek engine (`src/dsv41`, `tools/dsv41`, its headers), its CMake module, and `include/strata/dsv41/hip_gfx906.h` |
-| `serve-ds41/` | the DeepSeek engine's server package: v0.2.13's `serve/`, renamed `serve_ds41` — 0.2.29's own server no longer carries the DeepSeek code paths |
+| `serve-ds41/` | the DeepSeek engine's server package: v0.2.13's `serve/`, renamed `serve_ds41` — 0.2.34's own server no longer carries the DeepSeek code paths |
 | `patches/` | changes to existing sources, carried as patch files and never as edits — see [patches/README.md](patches/README.md) |
 | `patches/optional/` | reviewed patches that are **not** applied by default |
 | `gfx906-performance-notes.md` | what other gfx906 projects do for these cards, and which switches this container turns on |
+| `HANDOFF.md` | **start here if you are picking up the performance work**: what was measured, what was withdrawn, the real open problem, the artifacts on disk, and the tasks to create with pi's `todo` tool |
 | `REFERENCE.md` | the detail behind every step below |
 
 The Strata sources are not in this folder: they are the repository's **`strata/` git submodule**, pinned to an upstream
-release tag (`v0.2.29`, engine 0.1.77). The tree is a plain upstream checkout — not one file in it is edited — and the
+release tag (`v0.2.34`, engine 0.1.84). The tree is a plain upstream checkout — not one file in it is edited — and the
 image is built from it as it is. This folder's own changes live in `patches/` (a change to an existing file) and
 `added-source-files/` (a new file), which `apply-source-patches.sh` puts into a copy of the tree before CMake runs. A
 rebuild therefore always produces the pinned sources plus this folder's patches, and a port to a newer Strata is a
@@ -59,7 +60,7 @@ release. The bump itself is three commands plus the patch refresh, in that same 
 | Model | Engine | Pack written by `pack` |
 | --- | --- | --- |
 | DeepSeek-V4.1-Flash | `strata-dsv41` (vendored, 0.1.59) | an index of a few MB under `/data/packs/dsv41`; the weights stay in the GGUF files |
-| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` (0.1.77) | about 1.4 GB under `/data/packs/default` |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B and the other Qwen MoE families (`qwen4exp`) | `strata` (0.1.84) | about 1.4 GB under `/data/packs/default` |
 
 ## What you need
 
@@ -95,7 +96,7 @@ cd Strata-gfx906
 gfx906-patches/build-image.sh
 ```
 
-That produces `strata-gfx906:0.2.29`. It is the long step — both engines are compiled, and each HIP source file twice
+That produces `strata-gfx906:0.2.34`. It is the long step — both engines are compiled, and each HIP source file twice
 (host and gfx906 device code) — so expect tens of minutes. `docker compose build` does the same thing; `build-image.sh`
 only stages the context without `.git` first:
 
@@ -319,7 +320,14 @@ The full table — every build failure, every start failure, and what each one m
 gfx906 is an opt-in, community-tested backend: the maintainers do not own a gfx906 card, and neither engine is tested by
 them on one. This image has been built and run on gfx906 cards, on both of its bases:
 
-- **0.2.29 (this folder)**: built and run on a gfx906 host (4 x MI60). Both engines compile and link; the tree's own
+- **0.2.34 (this folder)**: built and run on the same gfx906 host (4 x MI60). Both engines plus the q4_lite-geometry
+  `strata-q4lite` compile and link; the tree's own gfx906 checks pass. `Qwen3.8-Flash-Next-Q8_0` served on four cards
+  (prefill 576 tok/s on an 1864-token prompt, decode 31-46 tok/s, `stop` with real content), and `Qwen4-35B-A3B-Q8_0`
+  (trunk view) served on two cards from the image's own `strata-q4lite` (ready in 60 s, prefill 351 tok/s, decode
+  23-57 tok/s, no post-long-prompt collapse). The DeepSeek engine is compiled and linked but has not been run on this
+  port: no DeepSeek-V4.1 GGUF on this host. An Inkling-2-Mini backend is being ported on the `gfx906-inkling` branch
+  (its engine loads the model but does not reach READY here yet).
+- **0.2.29** (the previous base): built and run on a gfx906 host (4 x MI60). Both engines compile and link; the tree's own
   gfx906 checks pass; the Qwen engine packed a 188 GB `Qwen3.8-Flash-Next-Q8_0` set and answered chat completions through
   `/v1/chat/completions` on one card with the experts streamed from disk (three cards were busy with another workload —
   REFERENCE.md, "What this build is verified to do", gives the configuration and the numbers with it). The DeepSeek

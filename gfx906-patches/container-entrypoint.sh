@@ -6,9 +6,10 @@
 # written by generate-run-config.py.  Everything the container keeps between starts is under /data (the host's
 # STRATA_DATA_DIR, ~/.strata/data by default).
 #
-# The image carries both engines, and the model decides which one runs:
-#   a Qwen GGUF              -> strata        (packed by tools/iq_pack.py, draft layer from `mtp`)
-#   a DeepSeek-V4.1 GGUF     -> strata-dsv41  (packed by tools/dsv41/pack_gguf.py, drafter in the pack)
+# The image carries the engines, and the model decides which one runs:
+#   a Qwen GGUF              -> strata          (packed by tools/iq_pack.py, draft layer from `mtp`)
+#   a Qwen4-35B-A3B GGUF     -> strata-q4lite   (the same sources at -DSTRATA_GEOMETRY=q4_lite; packed like a Qwen set)
+#   a DeepSeek-V4.1 GGUF     -> strata-dsv41    (packed by tools/dsv41/pack_gguf.py, drafter in the pack)
 # generate-run-config.py reads the GGUF's `general.architecture` and writes the run config for the engine that model needs; `pack`
 # runs the matching packer.  Nothing has to be chosen by hand.
 #
@@ -33,6 +34,7 @@ set -eu
 APP=${STRATA_APP:-/opt/strata}
 ENGINE=${STRATA_ENGINE:-$APP/engine/strata}
 ENGINE_DS41=${STRATA_ENGINE_DS41:-$APP/engine/strata-dsv41}
+ENGINE_Q4LITE=${STRATA_ENGINE_Q4LITE:-$APP/engine/strata-q4lite}
 PY=$APP/venv/bin/python3
 DATA=${STRATA_DATA_DIR:-/data}
 CONFIG_DIR=$DATA/config
@@ -318,6 +320,11 @@ cmd_serve() {
         SERVER=serve_ds41.server
     else
         [ -x "$ENGINE" ] || die "the engine $ENGINE is missing from this image"
+        # Qwen4-35B-A3B (q4_lite shape): generate-run-config.py names the geometry-compiled engine when the image has one
+        if [ "$shape" = "q4_lite" ] && [ ! -x "$ENGINE_Q4LITE" ]; then
+            say "[!] q4_lite shape (Qwen4-35B-A3B) but no $ENGINE_Q4LITE in this image: the flash_next engine"
+            say "    is compiled for a different model shape and will refuse or misrun it."
+        fi
         SERVER=serve.server
     fi
     set -- --engine strata --config "$CONFIG" --host "$BIND_HOST" --port "$PORT"
@@ -327,7 +334,13 @@ cmd_serve() {
     if [ -n "$PARALLEL" ]; then
         set -- "$@" --parallel "$PARALLEL"
     fi
-    say "[i] engine $fam: $([ "$fam" = "ds41" ] && echo "$ENGINE_DS41" || echo "$ENGINE"), cards ${GPUS:-every visible card}, context ${CONTEXT:-$([ "$fam" = ds41 ] && echo 8192 || echo 32768)}"
+    case "$fam" in
+        ds41) ENGINE_NOW=$ENGINE_DS41; CTX_NOW=${CONTEXT:-8192} ;;
+        *)    if [ "$shape" = "q4_lite" ] && [ -x "$ENGINE_Q4LITE" ]; then ENGINE_NOW=$ENGINE_Q4LITE
+              else ENGINE_NOW=$ENGINE; fi
+              CTX_NOW=${CONTEXT:-32768} ;;
+    esac
+    say "[i] engine $fam: $ENGINE_NOW, cards ${GPUS:-every visible card}, context $CTX_NOW"
     say "[i] API on http://$BIND_HOST:$PORT (the web page is at /, clients use /v1)"
     cd "$APP"
     exec "$PY" -m "$SERVER" "$@"

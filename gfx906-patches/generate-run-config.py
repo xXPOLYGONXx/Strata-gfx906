@@ -14,7 +14,7 @@ the port.
   python3 generate-run-config.py --out /data/config/strata.json      # or .../strata-dsv41.json
   python3 generate-run-config.py --print                            # the same JSON on stdout, nothing written
   python3 generate-run-config.py --print-model                      # the shard 1 `pack` hands to the packer
-  python3 generate-run-config.py --print-family                      # "qwen" or "ds41": which packer, which config file
+  python3 generate-run-config.py --print-family                      # "qwen" or "ds41": which engine runs
   python3 generate-run-config.py --print-config-path                 # the run config this model needs
   python3 generate-run-config.py --print-shape                       # flash_next | q4_lite | unknown: the geometry it needs
 
@@ -34,6 +34,9 @@ from pathlib import Path
 APP = os.environ.get("STRATA_APP", "/opt/strata")
 ENGINE_QWEN = os.environ.get("STRATA_ENGINE", os.path.join(APP, "engine", "strata"))
 ENGINE_DS41 = os.environ.get("STRATA_ENGINE_DS41", os.path.join(APP, "engine", "strata-dsv41"))
+# The Qwen4-35B-A3B engine: the same sources with -DSTRATA_GEOMETRY=q4_lite (the geometry is a compile-time choice,
+# strata/docs/QWEN4_35B.md).  generate-run-config.py picks it for a q4_lite-shaped GGUF when the image carries it.
+ENGINE_Q4LITE = os.environ.get("STRATA_ENGINE_Q4LITE", os.path.join(APP, "engine", "strata-q4lite"))
 ROCM_LIB = os.environ.get("STRATA_ROCM_LIB", "/opt/rocm/lib")
 
 DEFAULT_MODEL_DIR = "/models"
@@ -189,7 +192,9 @@ def gguf_shape(path: Path) -> str:
                          f"{arch}.embedding_length", f"{arch}.expert_feed_forward_length"))
     layers, experts = m.get(f"{arch}.block_count"), m.get(f"{arch}.expert_count")
     hidden, ff = m.get(f"{arch}.embedding_length"), m.get(f"{arch}.expert_feed_forward_length")
-    if arch == "qwen4exp" and (layers, experts, hidden, ff) == (40, 256, 2048, 512):
+    # 40 layers in the trunk view qwen4_split_gguf.py writes; the full GGUF counts its MTP layer too (blk.40),
+    # so its block_count is 41.  Both are Qwen4-35B-A3B.
+    if arch == "qwen4exp" and layers in (40, 41) and (experts, hidden, ff) == (256, 2048, 512):
         return "q4_lite"
     if arch == "qwen4exp" and layers == 48 and experts == 512:
         return "flash_next"
@@ -360,6 +365,11 @@ def pick_ple(shard1: Path, model_files: list[Path]) -> Path | None:
 def build_qwen(shard1: Path) -> dict:
     model_files = gguf_files(shard1.parent)
     name = model_name(shard1, "qwen")
+    # Qwen4-35B-A3B (the q4_lite shape) needs the geometry-compiled engine; the flash_next build's kernels are not
+    # it.  Without a strata-q4lite in the image the main engine is named and the engine itself says what it lacks.
+    exe = ENGINE_QWEN
+    if gguf_shape(shard1) == "q4_lite" and os.path.isfile(ENGINE_Q4LITE):
+        exe = ENGINE_Q4LITE
     pack = Path(env_str("PACK_DIR", DEFAULT_PACK_QWEN))
     check_pack_qwen(pack)
     ple = pick_ple(shard1, model_files)
@@ -371,7 +381,12 @@ def build_qwen(shard1: Path) -> dict:
     if ple is not None:
         args += ["--ple-gguf", str(ple)]
     args += ["--expert-profile", str(expert_profile(name)), "--expert-cache", env_str("EXPERT_CACHE", "auto")]
-    args += ["--prefill", env_str("PREFILL", "512")]
+    # 1024 rather than 512: a prompt chunk's expert bytes are read once per chunk, so while the expert tier is
+    # smaller than the model the chunk size is nearly free throughput (2x the tokens for the same bytes).  The
+    # engine steps the chunk down (6144..512) when a stage's prompt buffers do not fit, so a too-large value
+    # degrades to the largest that does.  PREFILL=256 is the value the 2-card Qwen4 runs used before that
+    # step-down was trusted; Qwen4-35B on 4 cards holds the chunk comfortably.
+    args += ["--prefill", env_str("PREFILL", "1024")]
 
     # --spec is the verify window, and the engine requires one of at least 2 for a native (IQ) pack - the pack this
     # container writes - whether or not a draft layer is there (engine 0.1.77: "it needs --native SHARD1, --spec T
@@ -401,7 +416,7 @@ def build_qwen(shard1: Path) -> dict:
         args += shlex.split(extra)
 
     cfg: dict = {
-        "exe": ENGINE_QWEN,
+        "exe": exe,
         "args": args,
         "cwd": APP,
         "tokenizer": str(pack / "tokenizer"),
@@ -430,8 +445,8 @@ def build_qwen(shard1: Path) -> dict:
     key = env_str("API_KEY")
     if key and not env_bool("NO_API_KEY"):
         cfg["api_key"] = key
-    if not os.path.isfile(ENGINE_QWEN):
-        fail(f"the engine {ENGINE_QWEN} is missing from this image")
+    if not os.path.isfile(exe):
+        fail(f"the engine {exe} is missing from this image")
     return cfg
 
 

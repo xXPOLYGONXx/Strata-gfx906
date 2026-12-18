@@ -54,7 +54,7 @@
 #   ROCM_TARBALL        the file name under ROCM_BASE_URL                  therock-dist-linux-gfx906-<version>.tar.gz
 #   ROCM_TARBALL_URL    the whole URL; overrides the three above (a mirror, a file server, an older release)
 #   ROCM_TARBALL_SHA256 sha256 of the tarball; optional, and the build says when it was not checked
-#   STRATA_VERSION      the engine's project() version, for the image label   0.1.77
+#   STRATA_VERSION      the engine's project() version, for the image label   0.1.84
 #   STRATA_PORTABLE     ON: one binary for older CPUs (AVX2 floor), like the community MI50 build
 #   STRATA_BUILD_JOBS   parallel compile jobs                              the builder's CPU count
 #   STRATA_CMAKE_ARGS   extra CMake flags, as one string (appended to the configure line)
@@ -250,15 +250,16 @@ RUN set -eux; \
 # is the wave32 backend and is refused beside gfx906.
 #
 # Two details that matter on a TheRock tree and are easy to get wrong:
+#   * STRATA_BUILD_INKLING2 (and its alias STRATA_BUILD_INKLING) must be OFF: the inkling2 subproject enables the CUDA
+#     language and asks for nvcc whenever STRATA_ENABLE_CUDA is on, and the gfx906 backend turns that on (it compiles the
+#     CUDA sources as HIP).  Upstream builds it on NVIDIA only; this image serves the Qwen and DeepSeek engines, and
+#     nothing in the tree links strata_inkling_core.  (A gfx906 strata-inkling is being ported on the gfx906-inkling
+#     branch: its HIP backend compiles for gfx906, but the engine does not reach READY on this host yet.)
 #   * CMAKE_C_COMPILER must be clang, not clang++, because STRATA_NATIVE_EXPERTS (on by default) calls
 #     enable_language(C) for ggml's native expert path.  With clang++ there CMake stops with
 #     "The CMAKE_C_COMPILER is set to a C++ compiler".
 #   * GPU_TARGETS must name gfx906.  Without it hip-config runs amdgpu-arch, which cannot detect a card inside a build
 #     container ("no ROCm-capable device is detected"), and quietly falls back to a default architecture.
-#   * STRATA_BUILD_INKLING2 (and its alias STRATA_BUILD_INKLING) must be OFF: the inkling2 subproject enables the CUDA
-#     language and asks for nvcc whenever STRATA_ENABLE_CUDA is on, and the gfx906 backend turns that on (it compiles the
-#     CUDA sources as HIP).  Upstream builds it on NVIDIA only; this image serves the Qwen and DeepSeek engines, and
-#     nothing in the tree links strata_inkling_core.
 # HIP_PLATFORM / HIPCXX / HIP_PATH / HIP_DEVICE_LIB_PATH are the environment hipcc and the HIP CMake package read; they
 # are set the way strata/docs/AMD_HIP.md and TheRock's own instructions set them.
 RUN set -eu; \
@@ -360,13 +361,62 @@ RUN set -eu; \
     fi; \
     echo "engines and device probe built"
 
+# The Qwen4-35B-A3B engine: the same tree, the same patches, one flag different - -DSTRATA_GEOMETRY=q4_lite (the model
+# shape its kernels are compiled for; strata/docs/QWEN4_35B.md, cmake/strata_geometry.cmake).  The geometry is a
+# compile-time choice, so Qwen4 needs its own binary beside the flash_next one - the image carries it as
+# /opt/strata/engine/strata-q4lite and generate-run-config.py picks it for a q4_lite-shaped GGUF (Qwen4-35B-A3B),
+# like it picks strata-dsv41 for a DeepSeek one.
+RUN set -eu; \
+    . "$ROCM_ROOT/.strata-rocm-info"; \
+    export HIP_PLATFORM=amd \
+           HIP_PATH="$ROCM_ROOT" \
+           HIPCXX="$STRATA_HIP_C_COMPILER" \
+           HIP_DEVICE_LIB_PATH="$STRATA_ROCM_DEVICE_LIBS" \
+           ROCM_PATH="$ROCM_ROOT" \
+           PATH="$STRATA_HIP_LLVM_BIN:$ROCM_ROOT/bin:$PATH"; \
+    jobs="${STRATA_BUILD_JOBS:-}"; \
+    if [ -z "$jobs" ]; then \
+        jobs=$(nproc); \
+        if [ "$jobs" -gt 16 ]; then jobs=16; fi; \
+    fi; \
+    cmake -S /src/strata/engine -B /build-q4 -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSTRATA_HIP_GFX906=ON \
+        -DSTRATA_ENABLE_HIP=OFF \
+        -DSTRATA_GEOMETRY=q4_lite \
+        -DSTRATA_BUILD_DSV41=OFF \
+        -DSTRATA_BUILD_INKLING=OFF \
+        -DSTRATA_BUILD_INKLING2=OFF \
+        -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+        -DGPU_TARGETS=gfx906 \
+        -DAMDGPU_TARGETS=gfx906 \
+        -DSTRATA_BUILD_TESTS=OFF \
+        -DSTRATA_PORTABLE="${STRATA_PORTABLE}" \
+        -DCMAKE_C_COMPILER="$STRATA_HIP_C_COMPILER" \
+        -DCMAKE_CXX_COMPILER="$STRATA_HIP_COMPILER" \
+        -DCMAKE_HIP_COMPILER="$STRATA_HIP_COMPILER" \
+        -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT" \
+        -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
+        -DCMAKE_HIP_FLAGS="--rocm-path=$ROCM_ROOT --rocm-device-lib-path=$STRATA_ROCM_DEVICE_LIBS" \
+        ${STRATA_CMAKE_ARGS} > /build-q4-configure.log 2>&1 || { tail -30 /build-q4-configure.log >&2; exit 1; }; \
+    status=0; \
+    nice -n 10 cmake --build /build-q4 --target strata -j "$jobs" > /build-q4-build.log 2>&1 || status=$?; \
+    if [ "$status" -ne 0 ]; then \
+        echo "---- the q4_lite build failed; its last lines ----" >&2; \
+        { grep -n -E 'error:|FAILED:' /build-q4-build.log || true; } | head -20 >&2; \
+        { tail -40 /build-q4-build.log || true; } >&2; \
+        exit "$status"; \
+    fi; \
+    test -x /build-q4/strata; \
+    echo "q4_lite engine built"
+
 # ----------------------------------------------------------------------------------------------------------------
 # Stage 3: the runtime - the same ROCm tree (without the build tools), the server and the built engine.
 # ----------------------------------------------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS runtime
 
 ARG ROCM_ROOT=/opt/rocm
-ARG STRATA_VERSION=0.1.77   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
+ARG STRATA_VERSION=0.1.84   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
 
 LABEL org.opencontainers.image.title="Strata (AMD gfx906)" \
       org.opencontainers.image.description="Strata inference engine built for AMD gfx906 (MI50/MI60/Radeon VII, wave64) on ROCm from TheRock, with the OpenAI/Anthropic-compatible server" \
@@ -456,6 +506,7 @@ COPY strata/docs/MANAGEMENT_PROTOCOL.md /opt/strata/docs/MANAGEMENT_PROTOCOL.md
 # this build cannot run is reported by name instead of failing at the first kernel launch).
 COPY --from=builder /build/strata /opt/strata/engine/strata
 COPY --from=builder /build/strata-dsv41 /opt/strata/engine/strata-dsv41
+COPY --from=builder /build-q4/strata /opt/strata/engine/strata-q4lite
 COPY --from=builder /build/strata-device /opt/strata/engine/strata-device
 
 COPY gfx906-patches/container-entrypoint.sh /opt/strata/container-entrypoint.sh
@@ -479,6 +530,7 @@ RUN set -eux; \
 ENV STRATA_APP=/opt/strata \
     STRATA_ENGINE=/opt/strata/engine/strata \
     STRATA_ENGINE_DS41=/opt/strata/engine/strata-dsv41 \
+    STRATA_ENGINE_Q4LITE=/opt/strata/engine/strata-q4lite \
     STRATA_ROCM_PATH=${ROCM_ROOT} \
     STRATA_ROCM_LIB=${ROCM_ROOT}/lib \
     STRATA_IN_DOCKER=1 \

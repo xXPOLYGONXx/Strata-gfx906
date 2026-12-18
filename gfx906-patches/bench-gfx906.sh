@@ -2,7 +2,7 @@
 # bench-gfx906.sh - one command to re-measure a model on this host's gfx906 cards, with the clocks printed first.
 #
 #   gfx906-patches/bench-gfx906.sh flash-next          # Qwen3.8-Flash-Next-Q8_0, four cards
-#   gfx906-patches/bench-gfx906.sh qwen4               # Qwen4-35B-A3B-Q8_0 (trunk view + q4_lite engine), two cards
+#   gfx906-patches/bench-gfx906.sh qwen4               # Qwen4-35B-A3B-Q8_0 (trunk view), two cards
 #   gfx906-patches/bench-gfx906.sh flash-next --keep   # leave the container up afterwards
 #
 # It prints the DPM level and the current/max sclk and mclk of every card BEFORE it starts (a card at 350 MHz HBM of
@@ -12,8 +12,9 @@
 #
 # Nothing here needs root.  Forcing the clocks does:  sudo gfx906-patches/gpu-performance-mode.sh --set
 #
-# Overridable: IMAGE (strata-gfx906:0.2.29), CONTAINER_ENGINE (docker, else podman), MODELS_DIR, DOWNLOADS_DIR,
-# DATA_DIR, Q4_ENGINE (a -DSTRATA_GEOMETRY=q4_lite build of strata), READY_TIMEOUT (600), REQ_TIMEOUT (90).
+# Overridable: IMAGE (strata-gfx906:0.2.34), CONTAINER_ENGINE (docker, else podman), MODELS_DIR, DOWNLOADS_DIR,
+# DATA_DIR, Q4_ENGINE (an engine to mount over the image's strata-q4lite, for testing a rebuild), READY_TIMEOUT (600),
+# REQ_TIMEOUT (90).
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -22,13 +23,15 @@ PRESET=${1:-flash-next}
 KEEP=0
 [ "${2:-}" = "--keep" ] && KEEP=1
 
-IMAGE=${IMAGE:-strata-gfx906:0.2.29}
+IMAGE=${IMAGE:-strata-gfx906:0.2.34}
 MODELS_DIR=${MODELS_DIR:-$HOME/models}
 DOWNLOADS_DIR=${DOWNLOADS_DIR:-$HOME/Downloads}
 DATA_DIR=${DATA_DIR:-$HOME/strata-bench}
 READY_TIMEOUT=${READY_TIMEOUT:-600}
 REQ_TIMEOUT=${REQ_TIMEOUT:-90}
-Q4_ENGINE=${Q4_ENGINE:-$HOME/q4build/build-q4/strata}
+Q4_ENGINE=${Q4_ENGINE:-}
+PACK_DIR=${PACK_DIR:-}
+EXPERT_PROFILE=${EXPERT_PROFILE:-}
 
 if [ -n "${CONTAINER_ENGINE:-}" ]; then ENGINE=$CONTAINER_ENGINE
 elif command -v docker >/dev/null 2>&1; then ENGINE=docker
@@ -49,12 +52,19 @@ case "$PRESET" in
         # the trunk view and the neutral profile are written once, by the tools upstream ships:
         #   terminal/tools/qwen4_split_gguf.py --gguf <shard1> --out <DATA_DIR>/models/Qwen4-35B-A3B-Q8_0-trunk.gguf
         #   terminal/tools/qwen4_neutral_profile.py <DATA_DIR>/models/qwen4-neutral-profile.bin
+        # Since 0.2.34 the image carries the q4_lite engine itself (/opt/strata/engine/strata-q4lite, built with
+        # -DSTRATA_GEOMETRY=q4_lite); generate-run-config.py picks it for this model's shape.  Q4_ENGINE only mounts
+        # a rebuild over it.
         MODEL_GGUF=/data/models/Qwen4-35B-A3B-Q8_0-trunk.gguf
         MODEL_NAME=qwen4-35b-a3b
         GPUS=${GPUS:-0,1}; CONTEXT=${CONTEXT:-4096}
-        EXTRA=${EXTRA:---ple-gguf /downloads/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --kv fp16}
-        [ -x "$Q4_ENGINE" ] || { say "[X] no q4_lite engine at $Q4_ENGINE (build it with -DSTRATA_GEOMETRY=q4_lite, or set Q4_ENGINE)"; exit 1; }
-        MOUNTS="-v $Q4_ENGINE:/opt/strata/engine/strata:ro,z -v $DATA_DIR/models:/data/models:ro,z"
+        PACK_DIR=${PACK_DIR:-/data/packs/qwen4-35b-q8}   # iq_pack.py over the trunk view (HANDOFF.md 6.3)
+        # the shipped expert-profile.bin is 48x512 and is refused by a 40x256 pack; the neutral profile is it (6.3)
+        EXPERT_PROFILE=${EXPERT_PROFILE:-/data/models/qwen4-neutral-profile.bin}
+        EXTRA=${EXTRA:---ple-gguf /models/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --kv fp16}
+        [ -f "$DATA_DIR/models/Qwen4-35B-A3B-Q8_0-trunk.gguf" ] || { say "[X] no trunk view at $DATA_DIR/models/Qwen4-35B-A3B-Q8_0-trunk.gguf (qwen4_split_gguf.py writes it; HANDOFF.md 6.3)"; exit 1; }
+        MOUNTS="-v $DATA_DIR/models:/data/models:ro,z"
+        [ -n "${Q4_ENGINE:-}" ] && [ -x "$Q4_ENGINE" ] && MOUNTS="$MOUNTS -v $Q4_ENGINE:/opt/strata/engine/strata-q4lite:ro,z"
         ;;
     *) say "[X] unknown preset '$PRESET' (flash-next | qwen4)"; exit 2 ;;
 esac
@@ -76,7 +86,7 @@ say "== starting $PRESET on cards $GPUS (image $IMAGE, port $PORT)"
     -v "$MODELS_DIR":/models:ro,z -v "$DOWNLOADS_DIR":/downloads:ro,z -v "$DATA_DIR":/data:z \
     $MOUNTS \
     -e MODEL_GGUF="$MODEL_GGUF" -e MODEL_NAME="$MODEL_NAME" -e GPUS="$GPUS" -e CONTEXT="$CONTEXT" \
-    -e STRATA_CONFIG_RESET=1 -e EXTRA_ARGS="$EXTRA" \
+    -e PACK_DIR="$PACK_DIR" -e EXPERT_PROFILE="$EXPERT_PROFILE" -e STRATA_CONFIG_RESET=1 -e EXTRA_ARGS="$EXTRA" \
     -p "127.0.0.1:$PORT:8080" "$IMAGE" >/dev/null
 
 cleanup() { [ "$KEEP" = "1" ] || "$ENGINE" rm -f "$NAME" >/dev/null 2>&1 || true; }

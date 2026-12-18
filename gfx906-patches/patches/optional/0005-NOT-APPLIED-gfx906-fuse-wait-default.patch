@@ -1,0 +1,45 @@
+# backend: both (engine/src/program/generate.cpp is the main engine's; the ds41 engine has its own)
+# 0005 - gfx906: default STRATA_FUSE_WAIT=1 - fold the verify window's host-flag waits into the copies after them.
+#
+# The 143-amdk fusions (wait_copy_i32_from_mapped / copy_rows_from_mapped_after) remove two dependent graph
+# nodes per doorbell layer: the plan-flag wait and the CPU-rows-flag wait become part of the copy kernels that
+# read those flags. Upstream defaults the fold on for gfx12 (the RDNA2/3 block in generate.cpp); a gfx906
+# build defines STRATA_HIP_GFX906 but NOT STRATA_USE_HIP (cmake/backends/hip.cmake), so it compiles the CUDA
+# branch of fuse_wait_on() / fuse_rows_on(), whose default is off - every doorbell layer paid the extra nodes.
+#
+# Measured 2026-12-09 on this fork's host (4x MI60 gfx906, EPYC 7551P, TheRock 10.3, image strata-gfx906:0.2.29),
+# Qwen3.8-Flash-Next-Q8_0, 4-card split auto, CONTEXT=8192, KV=int8, SPEC=3, serve, warm windows:
+#   decode 32.7 / 34.7 / 35.6 tok/s with the fold against 31.9 / 33.8 without (same requests, greedy, temp 0).
+# The measured arm carried six further switches; five are provably inert in a gfx906 build (FUSE_HITS and
+# QFUSE_HC compile to false, ONE_TOKEN_COMMIT is already default-on, Q80_ROWS1 needs dev_class 1/2/3, GU_NT512
+# is n_embd-2048-only) and I8_DEFER is prefill-only with no measured prompt change - so the decode delta is
+# FUSE_WAIT's. Bitwise: STRATA_TAP_FILE residual taps (layers 5/15/25/35/45, every window row, raw floats,
+# one-shot, --adapt-every 0, 16 tokens) are byte-identical with and without the fold.
+#
+# The fold is opt-out: an explicit STRATA_FUSE_WAIT wins (setenv overwrite=0); =0 restores the separate waits,
+# =2 folds only the plan's. The default path's OUTPUT is byte-identical; only the node count changes.
+# Full investigation: gfx906-patches/bench-results/2026-12-09-gfx906-roundtrip/README.md
+#
+# --- the patch -----------------------------------------------------------------------------------------------
+--- a/engine/src/program/generate.cpp	2026-12-09 16:01:27.398000000 +0100
++++ b/engine/src/program/generate.cpp	2026-12-09 16:01:27.424000000 +0100
+@@ -4922,6 +4922,19 @@
+         } else (void) cudaGetLastError();
+     }
+ #endif
++#if defined(STRATA_HIP_GFX906)
++    // gfx906: fold the verify window's host-flag waits into the copies that follow them (143-amdk's
++    // wait_copy_i32_from_mapped / copy_rows_from_mapped_after). The RDNA2/3 block below defaults this on for
++    // gfx12; a gfx906 build compiles the CUDA branch of fuse_wait_on(), whose default is off, so every
++    // doorbell layer paid two extra dependent graph nodes (the plan's wait and the CPU rows'). A dependent
++    // node costs microseconds whatever it does (upstream's gfx1201 figure: ~2.4 us).
++    // Measured 2026-12-09 on 4x MI60 (gfx906), Qwen3.8-Flash-Next-Q8_0, serve, warm windows: decode
++    // 32.7 / 34.7 / 35.6 tok/s with the fold against 31.9 / 33.8 without (the same requests, greedy);
++    // the per-layer residual taps (STRATA_TAP_FILE, layers 5/15/25/35/45, every window row of a 16-token
++    // one-shot) are byte-identical with and without. STRATA_FUSE_WAIT=0 restores the separate waits,
++    // =2 folds only the plan's. See gfx906-patches/bench-results/2026-12-09-gfx906-roundtrip/.
++    setenv("STRATA_FUSE_WAIT", "1", 0);   // an explicit STRATA_FUSE_WAIT wins (overwrite=0)
++#endif
+     strata::core::set_coupled_draft(o.coupled_draft);
+ #if defined(__linux__) && !defined(STRATA_GPU_METAL)
+     {   // THE CARD'S NUMA NODE (strata/kernels/cpu/card_node.hpp): on a machine with two or more memory nodes the process

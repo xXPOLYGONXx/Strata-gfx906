@@ -526,6 +526,29 @@ measurement, not a number to be copied — see "Measuring on your hardware" belo
 
 ## What this build is verified to do
 
+**Built and run (0.2.34, engine 0.1.84).** Same host as the 0.2.29 run below (4 x Instinct MI60 32 GiB, EPYC 7551P,
+125 GiB RAM, AlmaLinux 10, rootless podman). From tag v0.2.34 plus `apply-source-patches.sh` (patches 0001-0008) the
+image builds four binaries, 0 errors:
+
+```
+$ strata --version              -> strata 0.1.84            (flash_next geometry)
+$ strata-q4lite --version       -> strata 0.1.84            (-DSTRATA_GEOMETRY=q4_lite, for Qwen4-35B-A3B)
+$ strata-dsv41 --version        -> strata-dsv41 0.1.84 build vendored-0.1.59
+$ strata-device --list-devices  -> 4 x "AMD Instinct MI60 / MI50", 32.0 GiB each
+```
+
+Served, on the finished image (`strata-gfx906:0.2.34`), with `bench-gfx906.sh`:
+
+- **Qwen3.8-Flash-Next-Q8_0**, four cards, the 0.2.29 pack: ready in 170 s; 1864-token prompt **575.9 tok/s**, short
+  decode **44-46 tok/s**, 512-token generation `stop` with 428 chars of content. One later 1024-token request hit a
+  single HTTP error on an otherwise idle host and the identical sequence passed minutes before it; not chased.
+- **Qwen4-35B-A3B-Q8_0** (trunk view, neutral profile, `--kv fp16`, PLE from shard 2), two cards, served by the
+  image's own `strata-q4lite`: ready in **60 s** (the 0.2.29 run took ~4-11 min), 1834-token prompt **350.9 tok/s**,
+  short decode **56-57 tok/s**, and **no decode collapse after a long prompt** - the 0.2.29 run's open problem
+  (bench-results/2026-12-09-gfx906-0.2.29) did not reproduce; a 1024-token request returned 318 chars of content with
+  `stop`.
+- **DeepSeek-V4.1-Flash**: compiled and linked, not run - no DeepSeek GGUF on this host (the 0.2.15-era set is gone).
+
 **Built (0.2.29, engine 0.1.77).** Built and run on a gfx906 host — 4 x Instinct MI60 (32 GiB each), EPYC 7551P,
 125 GiB of RAM, AlmaLinux 10, rootless podman — with the toolchain this image fetches: TheRock
 `therock-dist-linux-gfx906-10.3.0a20261027`, clang 24. Three binaries compiled and linked from `strata/` at tag v0.2.29
@@ -588,15 +611,24 @@ So the SMU message failures this host logs (`Failed to send message 0x10, respon
 table!`, three of the four cards) do **not** stop DPM, and forcing the performance level is not a remedy for anything
 measured here. `--set` below exists for the case where a card genuinely does not ramp.
 
-**Decode on this build is launch-bound, not bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token (top-10 of 512
-experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the measured
-36-41 tok/s is ~12% of it. Per token the engine issues ~1440 small expert GEMMs (1 x 2560 x 640), and
-`bench/launch-overhead.hip` measures a dependent small launch at **11.8 us** on this card: 1440 of them are **~17 ms**
-of the ~25 ms per-token budget. The memory traffic is ~3 ms of it. A layer hand-off is ~10 KB (~0.7 us at the probed
-14 GB/s), so the number of cards is not the lever either.
+**The routed experts are already fused, and already near bandwidth-bound.** Flash-Next Q8_0 moves 2.36 GB per token
+(top-10 of 512 experts, 48 layers, hidden 2560, ff 640); at the measured 772 GB/s that is a 327 tok/s ceiling, and the
+measured 36-41 tok/s is ~12% of it. But the expert step is not where that gap lives: `native_expert_grouped` already
+takes all top-k experts in one call, `session_capture` already captures two graphs per layer, and
+`native_expert_bench` on real Q8_0 rows measures one layer's whole routed-expert step at one token at **~90 us**, with
+the gate/up phase at **590 GB/s — 76% of this card's measured peak**. Across 48 layers that is **~4.3 ms per token**.
 
-The levers, in order: **fewer, larger launches** (fused/batched expert products, graph capture), then a smaller quant.
-Not the DPM level, not the memory clock.
+An earlier version of this page said decode was launch-bound (~1440 launches x 11.8 us = ~17 ms). That was an
+inference from arithmetic, never checked against the code, and it is withdrawn: the launch count was wrong by more
+than an order of magnitude. `bench/launch-overhead.hip`'s 11.8 us per dependent launch is a real number; multiplying
+it by an assumed count was not a measurement.
+
+**~20 ms of the ~25 ms per-token budget is therefore unaccounted for**, and the honest next step is a profile of one
+decode step, not another guess. Candidates, none measured: QSA attention (24 heads, indexer top-k 2048), the GDN
+layers, the dense projections, KV streaming, the per-layer doorbell host round-trip, the layer hand-off. A layer
+hand-off itself is ~10 KB (~0.7 us at the probed 14 GB/s), so the card count is not obviously the lever either.
+
+See bench-results/2026-12-09-gfx906-0.2.29 for the bench table and the correction.
 
 ```sh
 sudo gfx906-patches/gpu-performance-mode.sh --set            # force the highest DPM level (root-owned sysfs)

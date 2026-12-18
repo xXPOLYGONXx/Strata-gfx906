@@ -16,7 +16,8 @@ set, and the diff between two such ports is a handful of files instead of the wh
 
 ## What was changed
 
-- **The Qwen backend is Strata 0.2.29** (engine `0.1.77`, `qwen4exp`) and is built for gfx906 from the upstream sources
+- **The Qwen backend is Strata 0.2.34** (engine `0.1.84`, `qwen4exp` — including the one-engine Qwen4-35B-A3B route,
+  `strata-q4-lite` having left every package in 0.2.32) and is built for gfx906 from the upstream sources
   as they are, with the missing CUDA→HIP mappings and two build fixes carried as patches.
 - **The DeepSeek backend was ported to gfx906 as well, and is carried at version 0.2.13** — the last upstream release
   that still contained it. Upstream removed the DeepSeek engine from the tree in v0.2.14, so this fork vendors v0.2.13's
@@ -82,7 +83,7 @@ rlimit type 8: operation not permitted`. Requirements, the full walkthrough and 
 ## The upstream sources
 
 The Strata sources themselves are not in this repository: they are the **`strata/` git submodule**, pinned to an
-upstream release tag (`v0.2.15` as of this commit). That is what makes a port to a newer Strata a one-line diff - bump
+upstream release tag (`v0.2.34` as of this commit). That is what makes a port to a newer Strata a one-line diff - bump
 the submodule pointer, refresh the patches, rebuild:
 
 ```sh
@@ -92,10 +93,10 @@ git submodule update --init strata
 git -C strata describe --tags             # what is pinned now
 
 git -C strata fetch --tags
-git -C strata checkout v0.2.29            # the tag you want (v0.2.29 is the newest upstream release)
+git -C strata checkout v0.2.34            # the tag you want (v0.2.34 is the newest upstream release)
 gfx906-patches/verify-container-files.sh  # do the patches still apply? it names any that do not
 git add strata
-git commit -m "[gfx906] strata v0.2.29"
+git commit -m "[gfx906] strata v0.2.34"
 ```
 
 `git -C strata` runs the submodule's git, so none of that needs a `cd`. The pin is a gitlink in this repository's

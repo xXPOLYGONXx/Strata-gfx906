@@ -36,6 +36,9 @@ APP = os.environ.get("STRATA_APP", "/opt/strata")
 ENGINE_QWEN = os.environ.get("STRATA_ENGINE", os.path.join(APP, "engine", "strata"))
 ENGINE_DS41 = os.environ.get("STRATA_ENGINE_DS41", os.path.join(APP, "engine", "strata-dsv41"))
 ENGINE_INKLING = os.environ.get("STRATA_ENGINE_INKLING", os.path.join(APP, "engine", "strata-inkling"))
+# The Qwen4-35B-A3B engine: the same sources with -DSTRATA_GEOMETRY=q4_lite (the geometry is a compile-time choice,
+# strata/docs/QWEN4_35B.md).  generate-run-config.py picks it for a q4_lite-shaped GGUF when the image carries it.
+ENGINE_Q4LITE = os.environ.get("STRATA_ENGINE_Q4LITE", os.path.join(APP, "engine", "strata-q4lite"))
 ROCM_LIB = os.environ.get("STRATA_ROCM_LIB", "/opt/rocm/lib")
 
 DEFAULT_MODEL_DIR = "/models"
@@ -369,6 +372,11 @@ def pick_ple(shard1: Path, model_files: list[Path]) -> Path | None:
 def build_qwen(shard1: Path) -> dict:
     model_files = gguf_files(shard1.parent)
     name = model_name(shard1, "qwen")
+    # Qwen4-35B-A3B (the q4_lite shape) needs the geometry-compiled engine; the flash_next build's kernels are not
+    # it.  Without a strata-q4lite in the image the main engine is named and the engine itself says what it lacks.
+    exe = ENGINE_QWEN
+    if gguf_shape(shard1) == "q4_lite" and os.path.isfile(ENGINE_Q4LITE):
+        exe = ENGINE_Q4LITE
     pack = Path(env_str("PACK_DIR", DEFAULT_PACK_QWEN))
     check_pack_qwen(pack)
     ple = pick_ple(shard1, model_files)
@@ -415,7 +423,7 @@ def build_qwen(shard1: Path) -> dict:
         args += shlex.split(extra)
 
     cfg: dict = {
-        "exe": ENGINE_QWEN,
+        "exe": exe,
         "args": args,
         "cwd": APP,
         "tokenizer": str(pack / "tokenizer"),
@@ -444,8 +452,8 @@ def build_qwen(shard1: Path) -> dict:
     key = env_str("API_KEY")
     if key and not env_bool("NO_API_KEY"):
         cfg["api_key"] = key
-    if not os.path.isfile(ENGINE_QWEN):
-        fail(f"the engine {ENGINE_QWEN} is missing from this image")
+    if not os.path.isfile(exe):
+        fail(f"the engine {exe} is missing from this image")
     return cfg
 
 

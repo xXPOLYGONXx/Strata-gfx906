@@ -6,9 +6,11 @@
 # written by generate-run-config.py.  Everything the container keeps between starts is under /data (the host's
 # STRATA_DATA_DIR, ~/.strata/data by default).
 #
-# The image carries both engines, and the model decides which one runs:
-#   a Qwen GGUF              -> strata        (packed by tools/iq_pack.py, draft layer from `mtp`)
-#   a DeepSeek-V4.1 GGUF     -> strata-dsv41  (packed by tools/dsv41/pack_gguf.py, drafter in the pack)
+# The image carries the engines, and the model decides which one runs:
+#   a Qwen GGUF              -> strata          (packed by tools/iq_pack.py, draft layer from `mtp`)
+#   a Qwen4-35B-A3B GGUF     -> strata-q4lite   (the same sources at -DSTRATA_GEOMETRY=q4_lite; packed like a Qwen set)
+#   a DeepSeek-V4.1 GGUF     -> strata-dsv41    (packed by tools/dsv41/pack_gguf.py, drafter in the pack)
+#   an Inkling-2-Mini GGUF   -> strata-inkling  (reads the GGUF natively: no pack, no draft layer by default)
 # generate-run-config.py reads the GGUF's `general.architecture` and writes the run config for the engine that model needs; `pack`
 # runs the matching packer.  Nothing has to be chosen by hand.
 #
@@ -25,6 +27,7 @@
 #   device      /opt/strata/engine/strata-device (--list-devices when no argument is given)
 #   engine      the Qwen engine, /opt/strata/engine/strata, e.g. engine --families
 #   ds41        the DeepSeek engine, /opt/strata/engine/strata-dsv41, e.g. ds41 --help
+#   inkling     the Inkling engine, /opt/strata/engine/strata-inkling, e.g. inkling --version
 #   health      the container health check, from inside the running container (docker exec <name> ...)
 #   shell       a shell in the container, with the engines on PATH
 #   help        this text
@@ -33,6 +36,8 @@ set -eu
 APP=${STRATA_APP:-/opt/strata}
 ENGINE=${STRATA_ENGINE:-$APP/engine/strata}
 ENGINE_DS41=${STRATA_ENGINE_DS41:-$APP/engine/strata-dsv41}
+ENGINE_INKLING=${STRATA_ENGINE_INKLING:-$APP/engine/strata-inkling}
+ENGINE_Q4LITE=${STRATA_ENGINE_Q4LITE:-$APP/engine/strata-q4lite}
 PY=$APP/venv/bin/python3
 DATA=${STRATA_DATA_DIR:-/data}
 CONFIG_DIR=$DATA/config
@@ -65,6 +70,7 @@ Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - container entrypoint.
   device      strata-device (--list-devices when no argument is given)
   engine      the Qwen engine, e.g. engine --families or engine --help
   ds41        the DeepSeek engine, e.g. ds41 --help or ds41 --version
+  inkling     the Inkling engine, e.g. inkling --version
   health      the container health check, from inside the running container (docker exec <name> /opt/strata/container-healthcheck.sh)
   shell       a shell in the container, with the engines on PATH
   help        this text
@@ -261,15 +267,16 @@ require_model() {
 }
 
 family() {
-    # "qwen" or "ds41", from the model's own GGUF metadata (generate-run-config.py reads general.architecture)
+    # "qwen", "ds41" or "inkling", from the model's own GGUF metadata (generate-run-config.py reads general.architecture)
     require_model
     "$PY" "$APP/generate-run-config.py" --print-family
 }
 
 config_for_family() {
     case "$1" in
-        ds41) echo "$CONFIG_DIR/strata-dsv41.json" ;;
-        *)    echo "$CONFIG_DIR/strata.json" ;;
+        ds41)    echo "$CONFIG_DIR/strata-dsv41.json" ;;
+        inkling) echo "$CONFIG_DIR/strata-inkling.json" ;;
+        *)       echo "$CONFIG_DIR/strata.json" ;;
     esac
 }
 
@@ -316,8 +323,16 @@ cmd_serve() {
         # serve/, where the DeepSeek code paths still live: dsml.py, ds_pictures.py, the family switch) is vendored
         # beside this image's own server as the package serve_ds41 - upstream removed those paths in v0.2.14
         SERVER=serve_ds41.server
+    elif [ "$fam" = "inkling" ]; then
+        [ -x "$ENGINE_INKLING" ] || die "the engine $ENGINE_INKLING is missing from this image"
+        SERVER=serve.server          # this image's own server: it routes an inkling2_loop config to the engine's flags
     else
         [ -x "$ENGINE" ] || die "the engine $ENGINE is missing from this image"
+        # Qwen4-35B-A3B (q4_lite shape): generate-run-config.py names the geometry-compiled engine when the image has one
+        if [ "$shape" = "q4_lite" ] && [ ! -x "$ENGINE_Q4LITE" ]; then
+            say "[!] q4_lite shape (Qwen4-35B-A3B) but no $ENGINE_Q4LITE in this image: the flash_next engine"
+            say "    is compiled for a different model shape and will refuse or misrun it."
+        fi
         SERVER=serve.server
     fi
     set -- --engine strata --config "$CONFIG" --host "$BIND_HOST" --port "$PORT"
@@ -327,7 +342,14 @@ cmd_serve() {
     if [ -n "$PARALLEL" ]; then
         set -- "$@" --parallel "$PARALLEL"
     fi
-    say "[i] engine $fam: $([ "$fam" = "ds41" ] && echo "$ENGINE_DS41" || echo "$ENGINE"), cards ${GPUS:-every visible card}, context ${CONTEXT:-$([ "$fam" = ds41 ] && echo 8192 || echo 32768)}"
+    case "$fam" in
+        ds41)    ENGINE_NOW=$ENGINE_DS41;    CTX_NOW=${CONTEXT:-8192} ;;
+        inkling) ENGINE_NOW=$ENGINE_INKLING; CTX_NOW=${CONTEXT:-8192} ;;
+        *)       if [ "$shape" = "q4_lite" ] && [ -x "$ENGINE_Q4LITE" ]; then ENGINE_NOW=$ENGINE_Q4LITE
+                 else ENGINE_NOW=$ENGINE; fi
+                 CTX_NOW=${CONTEXT:-32768} ;;
+    esac
+    say "[i] engine $fam: $ENGINE_NOW, cards ${GPUS:-every visible card}, context $CTX_NOW"
     say "[i] API on http://$BIND_HOST:$PORT (the web page is at /, clients use /v1)"
     cd "$APP"
     exec "$PY" -m "$SERVER" "$@"
@@ -337,6 +359,11 @@ cmd_pack() {
     paths
     fam=$(family)
     SHARD=$("$PY" "$APP/generate-run-config.py" --print-model) || exit 1
+    if [ "$fam" = "inkling" ]; then
+        say "[i] Inkling-2-Mini: the engine reads the GGUF natively - there is no pack to make."
+        say "[i] the model is $SHARD; 'config' prints the run config, 'serve' starts it."
+        return 0
+    fi
     if [ "$fam" = "ds41" ]; then
         PACK=${PACK_DIR:-/data/packs/dsv41}
         mkdir -p "$PACK"
@@ -374,6 +401,11 @@ cmd_mtp() {
         say "    folder), so there is no separate draft layer to build. Nothing to do."
         return 0
     fi
+    if [ "$(family)" = "inkling" ]; then
+        say "[i] this is an Inkling-2-Mini model: its drafter is a dflash2.safetensors beside the model (DRAFT=on),"
+        say "    not an MTP layer. Nothing to do."
+        return 0
+    fi
     SRC=${MTP_SRC:-/data/mtp/src}
     QUANT=${MTP_EXPERTS:-q2_0}
     OUT=${MTP_GGUF:-/data/mtp/mtp-$QUANT.gguf}
@@ -392,6 +424,10 @@ cmd_mtp() {
 
 cmd_info() {
     paths
+    if [ "$(family)" = "inkling" ]; then
+        say "[i] Inkling-2-Mini: the engine reads the GGUF natively (no pack). The engine's own view:"
+        exec "$ENGINE_INKLING" --info "$@"
+    fi
     if [ "$(family)" = "ds41" ]; then
         PACK=${PACK_DIR:-/data/packs/dsv41}
         [ -d "$PACK" ] || die "no pack at $PACK: make it with 'docker compose ... run --rm strata pack'"

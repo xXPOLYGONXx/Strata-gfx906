@@ -362,6 +362,55 @@ RUN set -eu; \
     fi; \
     echo "engines and device probe built"
 
+# The Qwen4-35B-A3B engine: the same tree, the same patches, one flag different - -DSTRATA_GEOMETRY=q4_lite (the model
+# shape its kernels are compiled for; strata/docs/QWEN4_35B.md, cmake/strata_geometry.cmake).  The geometry is a
+# compile-time choice, so Qwen4 needs its own binary beside the flash_next one - the image carries it as
+# /opt/strata/engine/strata-q4lite and generate-run-config.py picks it for a q4_lite-shaped GGUF (Qwen4-35B-A3B),
+# like it picks strata-dsv41 for a DeepSeek one.
+RUN set -eu; \
+    . "$ROCM_ROOT/.strata-rocm-info"; \
+    export HIP_PLATFORM=amd \
+           HIP_PATH="$ROCM_ROOT" \
+           HIPCXX="$STRATA_HIP_C_COMPILER" \
+           HIP_DEVICE_LIB_PATH="$STRATA_ROCM_DEVICE_LIBS" \
+           ROCM_PATH="$ROCM_ROOT" \
+           PATH="$STRATA_HIP_LLVM_BIN:$ROCM_ROOT/bin:$PATH"; \
+    jobs="${STRATA_BUILD_JOBS:-}"; \
+    if [ -z "$jobs" ]; then \
+        jobs=$(nproc); \
+        if [ "$jobs" -gt 16 ]; then jobs=16; fi; \
+    fi; \
+    cmake -S /src/strata/engine -B /build-q4 -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSTRATA_HIP_GFX906=ON \
+        -DSTRATA_ENABLE_HIP=OFF \
+        -DSTRATA_GEOMETRY=q4_lite \
+        -DSTRATA_BUILD_DSV41=OFF \
+        -DSTRATA_BUILD_INKLING=OFF \
+        -DSTRATA_BUILD_INKLING2=OFF \
+        -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+        -DGPU_TARGETS=gfx906 \
+        -DAMDGPU_TARGETS=gfx906 \
+        -DSTRATA_BUILD_TESTS=OFF \
+        -DSTRATA_PORTABLE="${STRATA_PORTABLE}" \
+        -DCMAKE_C_COMPILER="$STRATA_HIP_C_COMPILER" \
+        -DCMAKE_CXX_COMPILER="$STRATA_HIP_COMPILER" \
+        -DCMAKE_HIP_COMPILER="$STRATA_HIP_COMPILER" \
+        -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT" \
+        -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
+        -DCMAKE_HIP_FLAGS="--rocm-path=$ROCM_ROOT --rocm-device-lib-path=$STRATA_ROCM_DEVICE_LIBS" \
+        ${STRATA_CMAKE_ARGS} > /build-q4-configure.log 2>&1 || { tail -30 /build-q4-configure.log >&2; exit 1; }; \
+    status=0; \
+    nice -n 10 cmake --build /build-q4 --target strata -j "$jobs" > /build-q4-build.log 2>&1 || status=$?; \
+    if [ "$status" -ne 0 ]; then \
+        echo "---- the q4_lite build failed; its last lines ----" >&2; \
+        { grep -n -E 'error:|FAILED:' /build-q4-build.log || true; } | head -20 >&2; \
+        { tail -40 /build-q4-build.log || true; } >&2; \
+        exit "$status"; \
+    fi; \
+    test -x /build-q4/strata; \
+    echo "q4_lite engine built"
+
 # ----------------------------------------------------------------------------------------------------------------
 # Stage 3: the runtime - the same ROCm tree (without the build tools), the server and the built engine.
 # ----------------------------------------------------------------------------------------------------------------
@@ -459,6 +508,7 @@ COPY strata/docs/MANAGEMENT_PROTOCOL.md /opt/strata/docs/MANAGEMENT_PROTOCOL.md
 COPY --from=builder /build/strata /opt/strata/engine/strata
 COPY --from=builder /build/strata-dsv41 /opt/strata/engine/strata-dsv41
 COPY --from=builder /build/strata-inkling /opt/strata/engine/strata-inkling
+COPY --from=builder /build-q4/strata /opt/strata/engine/strata-q4lite
 COPY --from=builder /build/strata-device /opt/strata/engine/strata-device
 
 COPY gfx906-patches/container-entrypoint.sh /opt/strata/container-entrypoint.sh
@@ -483,6 +533,7 @@ ENV STRATA_APP=/opt/strata \
     STRATA_ENGINE=/opt/strata/engine/strata \
     STRATA_ENGINE_DS41=/opt/strata/engine/strata-dsv41 \
     STRATA_ENGINE_INKLING=/opt/strata/engine/strata-inkling \
+    STRATA_ENGINE_Q4LITE=/opt/strata/engine/strata-q4lite \
     STRATA_ROCM_PATH=${ROCM_ROOT} \
     STRATA_ROCM_LIB=${ROCM_ROOT}/lib \
     STRATA_IN_DOCKER=1 \

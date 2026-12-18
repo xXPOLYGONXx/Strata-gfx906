@@ -530,9 +530,32 @@ def build_ds41(shard1: Path) -> dict:
 
 
 # ---------------------------------------------------------------- the Inkling engine's config
+def ensure_inkling_tokenizer(shard1: Path) -> Path:
+    """The GGUF carries the whole tokenizer in its metadata (o200k BPE, 200,058 tokens, the chat template); the server
+    wants it as a directory (vocab.json + merges + ...).  tools/strata_tokenizer.py extracts exactly that - the same
+    extractor the Qwen pack's tokenizer/ is written by - once, into the data volume, and the result is kept."""
+    out = Path(env_str("TOKENIZER_DIR",
+                       str(Path(os.environ.get("STRATA_DATA_DIR", "/data")) / "tokenizer" / "inkling")))
+    if (out / "vocab.json").is_file():
+        return out
+    tools = Path(APP) / "tools"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    try:
+        import strata_tokenizer
+    except ImportError as e:
+        fail(f"cannot import tools/strata_tokenizer.py from {tools}: {e}")
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"[config] extracting the Inkling tokenizer from {shard1.name} into {out}", file=sys.stderr, flush=True)
+    strata_tokenizer.extract(str(shard1), str(out))
+    if not (out / "vocab.json").is_file():
+        fail(f"the tokenizer extraction wrote no vocab.json into {out}")
+    return out
+
+
 def build_inkling(shard1: Path) -> dict:
-    """Inkling-2-Mini: strata-inkling reads the GGUF natively - there is no pack and no separate tokenizer file
-    (serve/server.py exports the tokenizer from the engine itself, `--export-tokenizer`)."""
+    """Inkling-2-Mini: strata-inkling reads the GGUF natively - there is no pack.  The tokenizer comes out of the
+    GGUF's own metadata (ensure_inkling_tokenizer), which is what serve/server.py loads."""
     name = model_name(shard1, "inkling-2-mini")
     args: list[str] = ["--native", str(shard1)]
     # 8192 rather than the family default's 128K: the KV of a 128K context does not fit a gfx906 card's VRAM beside
@@ -552,6 +575,7 @@ def build_inkling(shard1: Path) -> dict:
         "exe": ENGINE_INKLING,
         "args": args,
         "cwd": APP,
+        "tokenizer": str(ensure_inkling_tokenizer(shard1)),
         "model_name": name,
         # serve/inkling_kind.py routes by this (its own flags, end tokens, channel tags)
         "arch": "inkling2_loop",

@@ -3,7 +3,6 @@
 #
 #   gfx906-patches/bench-gfx906.sh flash-next          # Qwen3.8-Flash-Next-Q8_0, four cards
 #   gfx906-patches/bench-gfx906.sh qwen4               # Qwen4-35B-A3B-Q8_0 (trunk view), two cards
-#   gfx906-patches/bench-gfx906.sh inkling             # Inkling-2-Mini-UD-Q8_K_XL, one card
 #   gfx906-patches/bench-gfx906.sh flash-next --keep   # leave the container up afterwards
 #
 # It prints the DPM level and the current/max sclk and mclk of every card BEFORE it starts (a card at 350 MHz HBM of
@@ -67,15 +66,7 @@ case "$PRESET" in
         MOUNTS="-v $DATA_DIR/models:/data/models:ro,z"
         [ -n "${Q4_ENGINE:-}" ] && [ -x "$Q4_ENGINE" ] && MOUNTS="$MOUNTS -v $Q4_ENGINE:/opt/strata/engine/strata-q4lite:ro,z"
         ;;
-    inkling)
-        # strata-inkling reads the GGUF natively: no pack, no trunk view.  23 GB of weights on one 32 GiB card.
-        MODEL_GGUF=/models/Inkling-2-Mini-UD-Q8_K_XL.gguf
-        MODEL_NAME=inkling-2-mini
-        GPUS=${GPUS:-0}; CONTEXT=${CONTEXT:-8192}
-        EXTRA=${EXTRA:-}
-        MOUNTS=""
-        ;;
-    *) say "[X] unknown preset '$PRESET' (flash-next | qwen4 | inkling)"; exit 2 ;;
+    *) say "[X] unknown preset '$PRESET' (flash-next | qwen4)"; exit 2 ;;
 esac
 
 say "== the cards, before anything runs"

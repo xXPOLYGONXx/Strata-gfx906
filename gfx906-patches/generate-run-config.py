@@ -534,8 +534,10 @@ def ensure_inkling_tokenizer(shard1: Path) -> Path:
     """The GGUF carries the whole tokenizer in its metadata (o200k BPE, 200,058 tokens, the chat template); the server
     wants it as a directory (vocab.json + merges + ...).  tools/strata_tokenizer.py extracts exactly that - the same
     extractor the Qwen pack's tokenizer/ is written by - once, into the data volume, and the result is kept."""
-    out = Path(env_str("TOKENIZER_DIR",
-                       str(Path(os.environ.get("STRATA_DATA_DIR", "/data")) / "tokenizer" / "inkling")))
+    # strata_tokenizer.extract() writes into <base>/tokenizer/, and that directory is what the run config names
+    base = Path(env_str("TOKENIZER_DIR",
+                        str(Path(os.environ.get("STRATA_DATA_DIR", "/data")) / "tokenizer" / "inkling")))
+    out = base / "tokenizer"
     if (out / "vocab.json").is_file():
         return out
     tools = Path(APP) / "tools"
@@ -545,9 +547,9 @@ def ensure_inkling_tokenizer(shard1: Path) -> Path:
         import strata_tokenizer
     except ImportError as e:
         fail(f"cannot import tools/strata_tokenizer.py from {tools}: {e}")
-    out.mkdir(parents=True, exist_ok=True)
+    base.mkdir(parents=True, exist_ok=True)
     print(f"[config] extracting the Inkling tokenizer from {shard1.name} into {out}", file=sys.stderr, flush=True)
-    strata_tokenizer.extract(str(shard1), str(out))
+    strata_tokenizer.extract(str(shard1), str(base))
     if not (out / "vocab.json").is_file():
         fail(f"the tokenizer extraction wrote no vocab.json into {out}")
     return out

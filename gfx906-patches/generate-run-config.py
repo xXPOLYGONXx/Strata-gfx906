@@ -627,8 +627,10 @@ def main(argv: list[str]) -> int:
         print(f"[config] engine {cfg['exe'].rsplit('/', 1)[-1]} for {family} "
               f"(GGUF architecture {gguf_architecture(shard1) or 'unknown'})", file=sys.stderr, flush=True)
         print(f"[config] model {cfg['model_name']}: {shard1}", file=sys.stderr, flush=True)
+        # the Inkling engine reads the GGUF natively: it has no --pack, and the line must not assume one
+        pack = args[args.index("--pack") + 1] if "--pack" in args else "(native GGUF, no pack)"
         print(f"[config] cards {cfg.get('gpu', 'every visible card')}, "
-              f"context {args[args.index('--max-context') + 1]}, pack {args[args.index('--pack') + 1]}",
+              f"context {args[args.index('--max-context') + 1]}, pack {pack}",
               file=sys.stderr, flush=True)
         if family == "inkling":
             print("[config] the Inkling engine reads the GGUF natively: there is no pack to make.", file=sys.stderr, flush=True)

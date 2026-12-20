@@ -164,6 +164,96 @@ def gguf_architecture(path: Path) -> str:
 
 
 # ---------------------------------------------------------------- the model
+def gguf_meta(path: Path, keys: tuple[str, ...]) -> dict:
+    """The asked-for metadata keys from a GGUF header (strings and unsigned ints), or {} when it cannot be read.
+
+    Only the metadata block is read: the magic, the version, the two counts, then the key/value pairs one at a time,
+    stopping once every asked-for key has been seen.  A 500 GB shard is opened and left after a few KB.
+    """
+    out: dict = {}
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return {}
+            version = struct.unpack("<I", f.read(4))[0]
+            if version == 1:
+                n_tensors, n_kv = struct.unpack("<II", f.read(8))
+            elif 2 <= version <= 3:
+                n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
+            else:
+                return {}
+            del n_tensors
+
+            def u64() -> int:
+                return struct.unpack("<Q", f.read(8))[0]
+
+            def u32() -> int:
+                return struct.unpack("<I", f.read(4))[0]
+
+            def string() -> str:
+                return f.read(u64()).decode("utf-8", "replace")
+
+            def skip(vtype: int) -> None:
+                if vtype in _FIXED:
+                    f.seek(_FIXED[vtype], 1)
+                elif vtype == 8:                      # a string: its length, then its bytes
+                    f.seek(u64(), 1)
+                elif vtype == 9:                      # an array: element type, count, then the elements
+                    etype, count = u32(), u64()
+                    if etype in _FIXED:
+                        f.seek(_FIXED[etype] * count, 1)
+                    elif etype == 8:
+                        for _ in range(count):
+                            f.seek(u64(), 1)
+                    else:
+                        raise ValueError(f"array of type {etype}")
+                else:
+                    raise ValueError(f"value type {vtype}")
+
+            for _ in range(n_kv):
+                key = string()
+                vtype = u32()
+                if key in keys:
+                    if vtype == 8:
+                        out[key] = string()
+                    elif vtype in (4, 5, 6, 7):      # uint32, int32, uint64, int64: the counts and lengths
+                        fmt = {4: "<I", 5: "<i", 6: "<Q", 7: "<q"}[vtype]
+                        out[key] = struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+                    else:
+                        skip(vtype)
+                    if len(out) == len(keys):
+                        return out
+                    continue
+                skip(vtype)
+            return out
+    except (OSError, struct.error, ValueError):
+        return out
+
+
+def gguf_architecture(path: Path) -> str:
+    """`general.architecture` from a GGUF header, or "" when it cannot be read."""
+    return str(gguf_meta(path, ("general.architecture",)).get("general.architecture", ""))
+
+
+# the shape the engine was compiled for (-DSTRATA_GEOMETRY): the GGUF's own counts say which one a model needs.
+# flash_next is the default build (48 layers, 512 experts, hidden 3072); q4_lite is Qwen4-35B-A3B (40, 256, 2048, ff 512).
+def gguf_shape(path: Path) -> str:
+    arch = gguf_architecture(path)
+    if not arch:
+        return "unknown"
+    m = gguf_meta(path, (f"{arch}.block_count", f"{arch}.expert_count",
+                         f"{arch}.embedding_length", f"{arch}.expert_feed_forward_length"))
+    layers, experts = m.get(f"{arch}.block_count"), m.get(f"{arch}.expert_count")
+    hidden, ff = m.get(f"{arch}.embedding_length"), m.get(f"{arch}.expert_feed_forward_length")
+    # 40 layers in the trunk view qwen4_split_gguf.py writes; the full GGUF counts its MTP layer too (blk.40),
+    # so its block_count is 41.  Both are Qwen4-35B-A3B.
+    if arch == "qwen4exp" and layers in (40, 41) and (experts, hidden, ff) == (256, 2048, 512):
+        return "q4_lite"
+    if arch == "qwen4exp" and layers == 48 and experts == 512:
+        return "flash_next"
+    return "unknown"
+
+
 def gguf_files(root: Path) -> list[Path]:
     """Every *.gguf up to three folders below root (a Hugging Face snapshot nests two deep), following symlinks."""
     found: list[Path] = []
@@ -338,7 +428,11 @@ def build_qwen(shard1: Path) -> dict:
     if ple is not None:
         args += ["--ple-gguf", str(ple)]
     args += ["--expert-profile", str(expert_profile(name)), "--expert-cache", env_str("EXPERT_CACHE", "auto")]
-    args += ["--prefill", env_str("PREFILL", "512")]
+    # Flash-Next's chunk: 1024 measured +20% over 512 at an 8K prompt on 4x MI50 Q8_0 (decode level,
+    # bench-results/2026-12-20-gfx906-q8rp); other geometries keep 512 (Qwen4-35B is tuned lower elsewhere).
+    # PREFILL still overrides.
+    _prefill_default = "1024" if gguf_shape(shard1) == "flash_next" else "512"
+    args += ["--prefill", env_str("PREFILL", _prefill_default)]
 
     if have_mtp:
         args += ["--mtp", str(mtp)]

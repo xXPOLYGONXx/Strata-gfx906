@@ -20,6 +20,8 @@
 #   cudaErrorNotSupported / cudaErrorUnknown                         other codes the sources name
 #   cudaDevAttrIntegrated, cudaDeviceGetPCIBusId                     device attributes (guarded out today, mapped for
 #                                                                    safety: an unused macro costs nothing)
+#   cudaDeviceGetP2PAttribute / cudaDevP2PAttrNativeAtomicSupported   the P2P probe pair (the platinum graft's
+#                                                                    multi-card probe; tools/par/e00_probe.cu names it)
 #   cudaOccupancyMaxActiveBlocksPerMultiprocessor                    qsa_select.cu's per-SM CTA count
 #   cudaFuncAttributes / cudaFuncGetAttributes                       kernel attribute queries
 #   cudaPointerAttributes / cudaPointerGetAttributes, cudaMemoryTypeDevice
@@ -40,7 +42,7 @@ diff --git a/include/strata/platform/hip_compat/strata_hip.h b/include/strata/pl
 index 180a1f6d..d662046b 100644
 --- a/include/strata/platform/hip_compat/strata_hip.h
 +++ b/include/strata/platform/hip_compat/strata_hip.h
-@@ -76,6 +76,28 @@
+@@ -76,6 +76,30 @@
  #define cudaDevAttrMemoryClockRate hipDeviceAttributeMemoryClockRate
  #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
  
@@ -58,6 +60,8 @@ index 180a1f6d..d662046b 100644
 +#define cudaErrorUnknown hipErrorUnknown
 +#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
 +#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
++#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
 +#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 +#define cudaFuncAttributes hipFuncAttributes
 +#define cudaFuncGetAttributes hipFuncGetAttributes

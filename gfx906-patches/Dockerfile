@@ -257,11 +257,17 @@ RUN set -eux; \
     python3 /src/strata/bench/test_gfx906_qsa_query_swizzle_guard.py
 
 # The gfx906 configure line from strata/docs/AMD_HIP.md, with the compiler and device libraries the TheRock stage resolved,
-# plus what a container needs: no tests, a portable CPU build, the pinned llama.cpp instead of a FetchContent download,
-# and both engine paths (STRATA_BUILD_DSV41=ON; the vendored cmake/strata_dsv41.cmake defines the DeepSeek targets).
+# plus what a container needs: no tests, a portable CPU build, and both engine paths (STRATA_BUILD_DSV41=ON; the vendored
+# cmake/strata_dsv41.cmake defines the DeepSeek targets).
+#
+# -DSTRATA_MMQ=ON is the MI50 performance graft (patches/0010): llama.cpp's MMQ prompt kernels - built from the tree's
+# own pinned ggml (third_party/strata-ggml, the same commit as the /opt/llama.cpp fetch above, whose vendors/hip.h the
+# graft's macro guard patches; that is why there is no -DSTRATA_GGML_DIR override any more) - plus the rp repacked-GEMM
+# prompt path (src/prefill/rp_moe.cu) beside them.  STRATA_MMQ_TQ_OVERLAY=OFF keeps the Gyro trellis instances out of a
+# gfx906 build, as the graft's own build line did.
 #
 # Do NOT add -DSTRATA_PREFILL_MMQ=ON or -DSTRATA_ENABLE_HIP=ON: the first is fatal without STRATA_ENABLE_HIP, the second
-# is the wave32 backend and is refused beside gfx906.
+# is the wave32 backend and is refused beside gfx906.  (STRATA_MMQ is a different switch and is required here.)
 #
 # Two details that matter on a TheRock tree and are easy to get wrong:
 #   * CMAKE_C_COMPILER must be clang, not clang++, because STRATA_NATIVE_EXPERTS (on by default) calls
@@ -292,7 +298,8 @@ RUN set -eu; \
         -DAMDGPU_TARGETS=gfx906 \
         -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_PORTABLE="${STRATA_PORTABLE}" \
-        -DSTRATA_GGML_DIR=/opt/llama.cpp \
+        -DSTRATA_MMQ=ON \
+        -DSTRATA_MMQ_TQ_OVERLAY=OFF \
         -DCMAKE_C_COMPILER="$STRATA_HIP_C_COMPILER" \
         -DCMAKE_CXX_COMPILER="$STRATA_HIP_COMPILER" \
         -DCMAKE_HIP_COMPILER="$STRATA_HIP_COMPILER" \

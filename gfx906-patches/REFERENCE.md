@@ -614,6 +614,7 @@ repeats it:
 | --- | --- | --- |
 | `0001-both-gfx906-compat-missing-mappings.patch` | both | 15 `cuda*`→HIP mappings the compat layer lacks. **Required**: without it `ninja strata` stops on `src/core/dflash2.cpp`, and so does `strata-dsv41` (it links the same kernels). |
 | `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on. |
+| `0010-both-gfx906-mi50-perf-graft.patch` | both | the MI50 performance graft (rpcribari/Strata platinum-r101, Niko1221/Strata PR #5361): the image builds with `-DSTRATA_MMQ=ON`, compiling llama.cpp's MMQ prompt kernels from the tree's own pinned ggml plus the rp repacked GEMM (`added-source-files/src/prefill/rp*`) beside them; the prompt path's defaults (`STRATA_PF_RP`, `STRATA_DENSE_MMQ`, `STRATA_MMQ_KQ`, `STRATA_DENSE_RP`, `STRATA_HIP_PROMPT_F16`, each `=0` turns that part off) are set by the engine itself on a gfx906 build. |
 
 The DeepSeek engine's own gfx906 changes are no longer patches: upstream removed the engine in v0.2.14, the sources are
 vendored, and the changes are part of that copy — `added-source-files/src/dsv41/GFX906-CHANGES.md` lists the six files,

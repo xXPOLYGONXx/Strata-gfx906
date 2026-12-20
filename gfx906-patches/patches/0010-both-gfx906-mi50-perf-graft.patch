@@ -1,0 +1,712 @@
+# backend: both
+# gfx906 MI50 performance: the platinum graft (rp prompt-path stack) from rpcribari/Strata platinum-r101 /
+# Niko1221/Strata PR #5361, ported onto v0.2.15.  New files (src/prefill/rp/, rp_moe.cu, the benches) live in
+# gfx906-patches/added-source-files/.  This patch is the wiring and the kernel changes:
+#   CMakeLists.txt / cmake/backends/cuda.cmake / cmake/backends/hip.cmake - -DSTRATA_MMQ=ON builds llama.cpp's MMQ
+#   prompt kernels (STRATA_MMQ=ON in the image's build line) with the repacked GEMM (src/prefill/rp_moe.cu) beside
+#   them; the hip_compat prelude is force-included into every HIP TU (through CMAKE_HIP_FLAGS, so the dsv41
+#   engine's own target-level -include survives CMake's option dedup).
+#   src/prefill/gemm.cu, include/strata/prefill/gemm.hpp - Gemm::native_mmq (STRATA_DENSE_MMQ=1) and the rp hooks.
+#   src/prefill/prefill.cpp - the MoE prompt products through the repacked GEMM (STRATA_PF_RP=1).
+#   src/kernels/cuda/native_mmvq.cu, iq_kernels.cu - the wave64 GEMV/MMVQ improvements.
+#   src/program/generate.cpp - the gfx906 prompt-path defaults (all =0-turn-off individual switches).
+#   third_party/.../vendors/hip.h - the __v*4 macro guard against the force-included prelude.
+#
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1c1a04a91..872abadce 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -89,6 +89,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+ endif()
+ 
+ option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
++# gfx906 platinum graft: llama.cpp's MMQ prompt kernels (the vendored ggml-cuda subset) + the graft's repacked-GEMM
++# prompt path, which rides on MMQ's gather and planning infrastructure (cmake/backends/cuda.cmake's strata_cuda_mmq)
++option(STRATA_MMQ "Build llama.cpp's MMQ prompt kernels (the gfx906 platinum graft)" OFF)
++option(STRATA_MMQ_KQUANTS "Build the MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K: the dense GGUF projections (STRATA_DENSE_MMQ)" ON)
+ # AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
+ # cuBLAS names are mapped by the headers in include/strata/platform/hip_compat/, which go first on the include path,
+ # and CUDA::cudart / CUDA::cublas become aliases of HIP's targets, so every CUDA target below stays as it is.  This is
+@@ -609,7 +613,7 @@ if(STRATA_NATIVE_EXPERTS)
+     list(APPEND _strata_mmq_types q5_0)
+   endif()
+   if(STRATA_ENABLE_CUDA AND STRATA_MMQ)
+-    strata_cuda_mmq()
++    strata_cuda_mmq()   # the MMQ prompt path + (gfx906 platinum graft) the rp repacked GEMM
+   elseif(STRATA_ENABLE_CUDA)
+     strata_cuda_pf_own()   # P4-SPLIT: no MMQ, Strata's own prompt kernels only
+   elseif(STRATA_PREFILL_MMQ AND STRATA_MMQ)
+diff --git a/cmake/backends/cuda.cmake b/cmake/backends/cuda.cmake
+index 7a8c0760e..55852b09b 100644
+--- a/cmake/backends/cuda.cmake
++++ b/cmake/backends/cuda.cmake
+@@ -108,9 +108,11 @@ macro(strata_cuda_mmq)
+     endif()
+     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in STRATA_PF_FUSED=1; CUDA
+     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
++    # src/prefill/rp_moe.cu: the gfx906 platinum graft's repacked-GEMM prompt path (rp/, MIT from mx-llama.cpp),
++    # riding on MMQ's gather and planning infrastructure (STRATA_PF_RP=1; on by default in a gfx906 build)
+     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu
+                 src/prefill/mmq_nvfp4_w4a8.cu
+-                src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
++                src/prefill/ggml_cuda_host.cu src/prefill/rp_moe.cu ${_strata_quantize_cu})
+     # P4-SPLIT: Strata's own prompt kernels (the fused int8 experts) are a library of their own, strata_pf_own, so that a
+     # build without llama.cpp's MMQ keeps them.  With MMQ they are compiled with strata_mmq's command line (strata_pf_own_mirror
+     # below) and strata_mmq hands them on (PUBLIC): every target that links strata_mmq gets the same objects as before.
+diff --git a/cmake/backends/hip.cmake b/cmake/backends/hip.cmake
+index a2bad586e..67979138a 100644
+--- a/cmake/backends/hip.cmake
++++ b/cmake/backends/hip.cmake
+@@ -20,6 +20,16 @@ macro(strata_hip_gfx906_toolchain)
+   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+   add_compile_definitions(STRATA_HIP_GFX906=1)
++  # graft: newer .cu files lean on nvcc's implicit CUDA runtime prelude (strata kernel headers use uint8_t and
++  # __forceinline__ before any cuda_runtime.h include); clang++ as HIP gives no prelude, so force-include the compat
++  # header into every HIP TU - the same shim hip_backend.cmake force-includes on the unified HIP path (the gfx906
++  # community images patch the same gap the same way).
++  file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat/cuda_runtime.h" _strata_gfx906_force)
++  # through CMAKE_HIP_FLAGS, not add_compile_options: CMake deduplicates equal options across the directory and the
++  # target option lists, and the vendored DeepSeek engine force-includes its own header with a target-level
++  # "-include" (cmake/strata_dsv41.cmake) - two "-include" tokens in one list collapse into one and the second path
++  # becomes a second input file ("cannot specify -o when generating multiple output files").
++  set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -include ${_strata_gfx906_force}")
+   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
+   set(_strata_gpu_runtime_target CUDA::cudart)
+   set(_strata_gpu_blas_target CUDA::cublas)
+diff --git a/include/strata/prefill/gemm.hpp b/include/strata/prefill/gemm.hpp
+index d977a86ab..f0cd53260 100644
+--- a/include/strata/prefill/gemm.hpp
++++ b/include/strata/prefill/gemm.hpp
+@@ -75,6 +75,8 @@ public:
+     /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
+     bool set_dequant_side(uint16_t* scratch2, std::string& err);
+ 
++    /// STRATA_DENSE_MMQ=1: false keeps the next native() calls on the dequantize + FP16 path (per-projection opt-out).
++    void set_dense_mmq(bool on) { dense_mmq_on_ = on; }
+     uint16_t* scratch() const { return scratch_; }
+     int64_t scratch_elems() const { return scratch_elems_; }
+     void* stream() const { return stream_; }
+@@ -140,6 +142,11 @@ private:
+     void* mmq_ctx_ = nullptr;
+     void* mmq_buf_ = nullptr;
+     bool mmq_failed_ = false;
++    bool dense_mmq_on_ = true;
++    // STRATA_DENSE_RP=1 (gfx906): the repacked GEMM's context and the per-call repacked weight (grow-only)
++    void* rp_ctx_ = nullptr;
++    void* rp_w_ = nullptr;
++    size_t rp_w_bytes_ = 0;
+     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
+     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+ };
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index d32955826..31ed9f842 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3405,6 +3405,16 @@ int d_qk(int t) {
+         default: return 0;
+     }
+ }
++// work items per block of a gate/up format (Fmt::ipb; 0 = not a gate/up format): row_dot_80_sub16 needs
++// (n_embd / qk) * ipb == 80
++int gu_ipb(int t) {
++    switch (t) {
++#define STRATA_IPB(T) case T: return Fmt<T>::ipb;
++        STRATA_GU_FMTS(STRATA_IPB)
++#undef STRATA_IPB
++        default: return 0;
++    }
++}
+ bool gu_split(int t) {
+     switch (t) {
+ #define STRATA_SP(T) case T: return kSplit<T> && !split_off<T>();
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index 21d3392fb..6041145f8 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -637,6 +637,10 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
+     }
+ }
+ 
++// P2: __vsubss4(x, 0x20202020) for bytes of x in [0, 63] (Q6_K's codes, so nothing saturates): x | 0x80 is x + 0x80 per
++// byte, minus 0x20 never borrows (0x60..0x9f), and the xor takes the 0x80 back: the same int8 bytes, 2 instructions
++// instead of ptxas's 8 for the saturating subtract sm_80 lacks
++__device__ __forceinline__ int sub32_bytes(int x) { return (x + 0x60606060) ^ 0x80808080; }
+ // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
+ // signed-byte subtraction, DP4A order, and the float accumulation sequence.
+ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
+@@ -648,7 +652,11 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
+         const int sc = scales[4 * i];
+         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
++#if defined(STRATA_HIP_GFX906)
++        const int vi = sub32_bytes(vil | vih);
++#else
+         const int vi = __vsubss4(vil | vih, 0x20202020);
++#endif
+         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+     }
+     return d * sumf;
+@@ -665,7 +673,11 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
+         const int sc = scs[i];
+         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
++#if defined(STRATA_HIP_GFX906)
++        const int vi = sub32_bytes(vil | vih);
++#else
+         const int vi = __vsubss4(vil | vih, 0x20202020);
++#endif
+         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+     }
+     return d * sumf;
+@@ -693,10 +705,6 @@ __device__ __forceinline__ const void* madw(const void* base, int k, int stride)
+ // conversion's, +0 included
+ __device__ __forceinline__ float i2f_small(int p_plus_magic) { return __int_as_float(p_plus_magic) - 12582912.0f; }
+ constexpr int kI2fMagic = 0x4B400000;
+-// P2: __vsubss4(x, 0x20202020) for bytes of x in [0, 63] (Q6_K's codes, so nothing saturates): x | 0x80 is x + 0x80 per
+-// byte, minus 0x20 never borrows (0x60..0x9f), and the xor takes the 0x80 back: the same int8 bytes, 2 instructions
+-// instead of ptxas's 8 for the saturating subtract sm_80 lacks
+-__device__ __forceinline__ int sub32_bytes(int x) { return (x + 0x60606060) ^ 0x80808080; }
+ // q6_q8_dot_sc with P2's integer forms: the dp4a inputs are the same 32-bit values, (dp * sc) the same int, and
+ // i2f_small its exact float (|dp * sc| <= 4 * 32 * 127 * 128 = 2.1M < 2^22), so every FFMA sees the bits q6_q8_dot_impl's does
+ __device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
+@@ -1045,6 +1053,33 @@ struct Q6KTraits {
+     [[maybe_unused]] static constexpr int TYPE = 14;   // ggml type
+     static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
+     __device__ static int kqs(int tid) { return tid % 32; }
++#if defined(STRATA_HIP_GFX906)
++    struct W { int vl, vh, vi0, vi1, sc0, sc1; float d; int bq8_offset; };
++    __device__ static W load(const Block* __restrict__ w, int iqs) {
++        W r;
++        r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
++        const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
++        const int vh_shift = 2 * ((iqs % 16) / 8);
++        r.vl = load_int_b2(w->ql, iqs);
++        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
++        r.vi0 = sub32_bytes(((r.vl >> 0) & 0x0f0f0f0f) | (((r.vh >> 0) << 4) & 0x30303030));
++        r.vi1 = sub32_bytes(((r.vl >> 4) & 0x0f0f0f0f) | (((r.vh >> 4) << 4) & 0x30303030));
++        r.sc0 = w->scales[scale_offset];
++        r.sc1 = w->scales[scale_offset + 4];
++        r.d = w->d;
++        return r;
++    }
++    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
++        const int u0 = reinterpret_cast<const int*>(x[r.bq8_offset + 0].qs)[iqs % 8];
++        const int u1 = reinterpret_cast<const int*>(x[r.bq8_offset + 2].qs)[iqs % 8];
++        const float d8_0 = __low2float(x[r.bq8_offset + 0].ds);
++        const float d8_1 = __low2float(x[r.bq8_offset + 2].ds);
++        float sumf = 0.0f;
++        sumf += d8_0 * (STRATA_DP4A(r.vi0, u0, 0) * r.sc0);
++        sumf += d8_1 * (STRATA_DP4A(r.vi1, u1, 0) * r.sc1);
++        return r.d * sumf;
++    }
++#else
+     struct W { int vl, vh; float d; const int8_t* scales; int bq8_offset; };
+     __device__ static W load(const Block* __restrict__ w, int iqs) {
+         W r;
+@@ -1067,19 +1102,21 @@ struct Q6KTraits {
+         }
+         return q6_q8_dot_impl(r.vl, r.vh, u, r.scales, r.d, d8);
+     }
++#endif
+ };
+ struct IQ4XSTraits {
+     using Block = IQ4XSBlock;
+     [[maybe_unused]] static constexpr int TYPE = 23;   // ggml type
+     static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
+     __device__ static int kqs(int tid) { return 4 * (tid % 8); }
+-    struct W { int2 v[4]; int ls; float dw; };
++    struct W { int2 v[4]; int ls; float dw; float d; };
+     __device__ static W load(const Block* __restrict__ w, int iqs) {
+         W r;
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
+         r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+         r.dw = __half2float(w->d);
++        r.d = r.dw * (r.ls - 32);
+         return r;
+     }
+     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+@@ -1091,8 +1128,7 @@ struct IQ4XSTraits {
+             sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
+             sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
+         }
+-        sumi *= r.ls - 32;
+-        const float d = r.dw * __low2float(x[iqs / 4].ds);
++        const float d = r.d * __low2float(x[iqs / 4].ds);
+         return d * sumi;
+     }
+ };
+@@ -1406,8 +1442,13 @@ template<> struct B6X<Q6KTraits> {
+         W r;
+         r.vl = t.vl;
+         r.vh = t.vh;
++#if defined(STRATA_HIP_GFX906)
++        r.sc[0] = t.sc0;   // the graft's Q6KTraits::W carries the two scales as int8 members
++        r.sc[1] = t.sc1;
++#else
+         r.sc[0] = t.scales[0];
+         r.sc[1] = t.scales[4];
++#endif
+         r.d = t.d;
+         return r;
+     }
+@@ -2403,9 +2444,32 @@ template<typename F, int NCOLS>
+ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+     const auto* w = static_cast<const typename F::Block*>(weights);
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+-    constexpr int R = 1;
+-    const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
+-    native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    // R rows a wavefront (S30 experiment, gfx906): the per-row arithmetic and its k order do not depend on R, so
++    // every row's sum is bitwise the R=1 output (mmvq_multi_parity).  R > 1 cuts the wave count and lets a wave
++    // keep several rows' weight loads in flight; the q8_1 activation words are then read once per row (L1 hits).
++    // STRATA_MMVQ_WAVE_R=2 or 4 (default 1) applies where the row count pays (n_out >= 2560; the test
++    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets mmvq_multi_parity exercise the wide shapes too).
++    static const int g_wave_r = [] {
++        const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
++        const int r = v != nullptr ? std::atoi(v) : 1;
++        return (r == 2 || r == 4) ? r : 1;
++    }();
++    static const int g_wave_r_minout = [] {
++        const char* v = std::getenv("STRATA_MMVQ_WAVE_R_MINOUT");
++        const int n = v != nullptr ? std::atoi(v) : 2560;
++        return n > 0 ? n : 1;
++    }();
++    const int rows = (g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1;
++    if (rows == 4) {
++        const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 4 - 1) / (4 * 4));
++        native_mmvq_wave_kernel<F, NCOLS, 4><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    } else if (rows == 2) {
++        const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 2 - 1) / (4 * 2));
++        native_mmvq_wave_kernel<F, NCOLS, 2><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    } else {
++        const unsigned blocks = unsigned((std::size_t(n_out) + 4 - 1) / 4);
++        native_mmvq_wave_kernel<F, NCOLS, 1><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    }
+ }
+ template<typename F>
+ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+diff --git a/src/kernels/native_grouped_parity.cpp b/src/kernels/native_grouped_parity.cpp
+index ec83e32c6..e0e13fbd8 100644
+--- a/src/kernels/native_grouped_parity.cpp
++++ b/src/kernels/native_grouped_parity.cpp
+@@ -399,7 +399,7 @@ int main(int argc, char** argv) {
+     cudaStream_t s;
+     ck(cudaStreamCreate(&s), "stream");
+     std::mt19937 rng(316);
+-    for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13,
++    for (int gu : {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13,
+ #ifdef STRATA_Q6K_EXPERTS
+                    14,
+ #endif
+@@ -416,4 +416,4 @@ int main(int argc, char** argv) {
+     std::printf("native_grouped_parity: %d failures\n", g_fail);
+     cudaStreamDestroy(s);
+     return g_fail ? 1 : 0;
+-}
++}
+\ No newline at end of file
+diff --git a/src/prefill/gemm.cu b/src/prefill/gemm.cu
+index c99b4ce5a..f303156b1 100644
+--- a/src/prefill/gemm.cu
++++ b/src/prefill/gemm.cu
+@@ -1,10 +1,19 @@
+ // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
+ #include "strata/prefill/gemm.hpp"
++#include <map>
++#include <string>
+ #include "strata/kernels/dequant_bf16.hpp"
+ #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
+-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
++#include "strata/core/emulate.hpp"
++// Gemm::native_mmq (opt-in STRATA_DENSE_MMQ=1): the dense projections through llama.cpp's int8 MMQ.  The wave32 HIP
++// build has it with STRATA_PREFILL_MMQ; the gfx906 build always compiles the MMQ sources (strata_mmq).
++#if (defined(STRATA_PREFILL_MMQ) || defined(STRATA_HIP_GFX906)) && defined(__HIPCC__)
++#define STRATA_GEMM_DENSE_MMQ 1
++#endif
++#if defined(STRATA_GEMM_DENSE_MMQ)
+ #include "strata/prefill/mmq_ids_margin.hpp"
+ #include "strata/prefill/moe_mmq.hpp"
++#include "strata/prefill/rp_moe.hpp"
+ #endif
+ 
+ #ifdef STRATA_USE_HIP
+@@ -673,9 +682,11 @@ Gemm::~Gemm() {
+     for (void* e : side_free_)
+         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
+     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
+-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
++#if defined(STRATA_GEMM_DENSE_MMQ)
+     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
+     if (mmq_buf_) cudaFree(mmq_buf_);
++    delete static_cast<strata::prefill::rp::Context*>(rp_ctx_);
++    if (rp_w_) cudaFree(rp_w_);
+ #endif
+ #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+     delete static_cast<HipLtState*>(hipblaslt_state_);
+@@ -1278,7 +1289,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
+     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
+ }
+ 
+-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
++#if defined(STRATA_GEMM_DENSE_MMQ)
+ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy) {
+     namespace mmq = strata::prefill::mmq;
+@@ -1287,7 +1298,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
+         const char* e = std::getenv("STRATA_DENSE_MMQ");
+         return e && e[0] == '1';
+     }();
+-    if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
++    if (!enabled || !dense_mmq_on_ || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
+     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
+     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
+@@ -1318,11 +1329,39 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
+         mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), (int64_t) ids_rows, stream_);
+         std::fprintf(stderr, "prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)\n");
+     }
++    // STRATA_DENSE_MMQ_PROFILE=1 (debug): each call timed (events + a sync), summed per type and shape
++    static const bool prof = std::getenv("STRATA_DENSE_MMQ_PROFILE") != nullptr;
++    cudaEvent_t pe0 = nullptr, pe1 = nullptr;
++    if (prof) { cudaEventCreate(&pe0); cudaEventCreate(&pe1); cudaEventRecord(pe0, (cudaStream_t) stream_); }
+     void* xq = mmq_buf_;
+     const int32_t* ident = (const int32_t*) ((uint8_t*) mmq_buf_ + ident_off);
+     int32_t* bounds = (int32_t*) ((uint8_t*) mmq_buf_ + bounds_off);
+     float* xf = (float*) scratch_;
+     auto* ctx = static_cast<mmq::Context*>(mmq_ctx_);
++    // STRATA_DENSE_RP=1: an IQ4_NL weight repacked once into rp_w_ for mx's repacked GEMM (the same products as MMQ,
++    // bitwise); ~0.1 ms of a ~9 ms 4096-token product, and no resident copy
++    namespace rp = strata::prefill::rp;
++    const bool use_rp = rp::dense_enabled() && rp::dense_supported(type, N, K);
++    size_t rp_bytes = 0;
++    if (use_rp) {
++        rp_bytes = rp::matrix_bytes(type, N, K);
++        if (rp_bytes > rp_w_bytes_) {
++            if (rp_w_) cudaFree(rp_w_);
++            if (cudaMalloc(&rp_w_, rp_bytes) != cudaSuccess) {
++                cudaGetLastError();
++                rp_w_ = nullptr;
++                rp_w_bytes_ = 0;
++                mmq_failed_ = true;
++                return false;
++            }
++            rp_w_bytes_ = rp_bytes;
++        }
++        if (!rp_ctx_) {
++            rp_ctx_ = new rp::Context();
++            std::fprintf(stderr, "prefill gemm: dense projections through the repacked GEMM (STRATA_DENSE_RP=1)\n");
++        }
++        rp::repack(type, W, mmq::matrix_bytes(type, N, K), rp_w_, rp_bytes, N, K, 1, stream_);
++    }
+ 
+     for (int64_t r0 = 0; r0 < T; r0 += R) {
+         const int64_t rows = (T - r0 < R) ? T - r0 : R;
+@@ -1343,7 +1382,33 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
+         p.max_rows = rows;
+         p.dst = Y + r0 * ldy;
+         p.ld_dst = ldy;
+-        ctx->run(p, stream_);
++        if (use_rp) {
++            p.w = rp_w_;
++            p.expert_bytes = rp_bytes;
++            static_cast<rp::Context*>(rp_ctx_)->run(p, stream_);
++        } else {
++            ctx->run(p, stream_);
++        }
++    }
++    if (prof) {
++        cudaEventRecord(pe1, (cudaStream_t) stream_);
++        cudaEventSynchronize(pe1);
++        float ms = 0.0f;
++        cudaEventElapsedTime(&ms, pe0, pe1);
++        cudaEventDestroy(pe0);
++        cudaEventDestroy(pe1);
++        struct Acc { double ms = 0; long n = 0; int64_t rows = 0; };
++        static std::map<std::string, Acc> acc;
++        static long calls = 0;
++        char key[96];
++        std::snprintf(key, sizeof key, "type %d [%lld -> %lld]%s", type, (long long) K, (long long) N,
++                      strata::prefill::rp::dense_enabled() && strata::prefill::rp::dense_supported(type, N, K) ? " rp" : "");
++        Acc& a = acc[key];
++        a.ms += ms; ++a.n; a.rows += T;
++        if (++calls % 400 == 0)
++            for (const auto& [k, v] : acc)
++                std::fprintf(stderr, "dense mmq profile: %-34s %6ld calls, %7lld rows/call, %8.3f ms/call, %9.1f ms\n",
++                             k.c_str(), v.n, (long long) (v.rows / v.n), v.ms / v.n, v.ms);
+     }
+     return true;
+ }
+@@ -1424,7 +1489,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
+                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
+         std::exit(1);
+     }
+-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
++#if defined(STRATA_GEMM_DENSE_MMQ)
+     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+ #endif
+ #ifndef STRATA_USE_HIP
+@@ -1520,4 +1585,4 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
+     f16(X, scratch_, Y, T, N, K, ldy, beta);
+ }
+ 
+-}  // namespace strata::prefill
++}  // namespace strata::prefill
+\ No newline at end of file
+diff --git a/src/prefill/prefill.cpp b/src/prefill/prefill.cpp
+index c15145860..1d2647c94 100644
+--- a/src/prefill/prefill.cpp
++++ b/src/prefill/prefill.cpp
+@@ -75,6 +75,7 @@
+ #include "strata/kernels/i8_expert_rule.hpp"
+ #include "strata/prefill/i8_group.hpp"
+ #include "strata/prefill/routed_stream.hpp"
++#include "strata/prefill/rp_moe.hpp"
+ #include "strata/core/peer_experts.hpp"
+ #include "strata/core/expert_nibble.hpp"
+ #include "strata/core/sm120_series.hpp"
+@@ -1555,6 +1556,12 @@ struct Prefill::Impl {
+     std::vector<SubRange> sub;
+     int64_t group_cap = 0;
+     std::unique_ptr<mmq::Context> mmq_ctx;
++    std::unique_ptr<rp::Context> rp_ctx;   // STRATA_PF_RP=1: the repacked IQ4_NL GEMM (gfx906)
++    // STRATA_PF_RP_CHECK=1 (debug): each repacked group also gathered as GGUF and run through MMQ, the outputs compared
++    uint8_t *rpc_gu = nullptr, *rpc_d = nullptr;
++    float* rpc_out = nullptr;
++    size_t rpc_out_cap = 0;
++    long long rpc_groups = 0, rpc_bad = 0;
+     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
+     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
+@@ -2016,6 +2023,9 @@ const MmqPlan& mmq_plan() {
+             p.any = true;
+             p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
+             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
++            if (rp::sized() && rp::supported(gt, kFF2, N))   // its group slots, repacked (each product on its own)
++                p.gu_max = std::max(p.gu_max, rp::matrix_bytes(gt, kFF2, N));
++            if (rp::sized() && rp::supported(dt, N, kFF)) p.d_max = std::max(p.d_max, rp::matrix_bytes(dt, N, kFF));
+             mf_note("mmq", "an MMQ tile exists for both products on every visible GPU", gt, dt);
+         }
+         if (mf) {
+@@ -3736,9 +3746,29 @@ ColdTrace g_cold;
+ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
++    // STRATA_DENSE_MMQ_SKIP=a,b,...: projections whose name holds one of these stay on the FP16 path under
++    // STRATA_DENSE_MMQ=1.  Default attn_k.,attn_v.: the K/V the decode reads, written from int8-rounded activations,
++    // cost the MTP drafts' acceptance (32K, IQ3_S: 72.7% -> 69.2%, decode -6%); on FP16 it is back (72.7%) for ~0.4%
++    // of the prompt gain, and the prompt logits' KL to the FP16 path halves.  STRATA_DENSE_MMQ_SKIP= (empty): none.
++    static const std::vector<std::string> skip = [] {
++        std::vector<std::string> v;
++        const char* e = std::getenv("STRATA_DENSE_MMQ_SKIP");
++        if (!e) return std::vector<std::string>{"attn_k.", "attn_v."};
++        if (e)
++            for (std::string s = e; !s.empty();) {
++                const size_t c = s.find(',');
++                if (c != 0) v.push_back(s.substr(0, c));
++                s = c == std::string::npos ? std::string() : s.substr(c + 1);
++            }
++        return v;
++    }();
++    bool off = false;
++    for (const auto& k : skip) off = off || name.find(k) != std::string::npos;
++    if (off) gm.set_dense_mmq(false);
+     const bool ct = g_cold.begin();
+     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
++    if (off) gm.set_dense_mmq(true);
+     return true;
+ }
+ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+@@ -6610,6 +6640,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
+                         // gathered at compact positions c = 0..ns-1 of the group buffers, as before (same bytes)
+                         const bool direct = use_mmq && lay.native && m.cache && mmq_plan().direct[(size_t) l] && !wmma_l;
++                        // STRATA_PF_RP=1 (gfx906, rp_moe.hpp): a gate/up (rp_gu) or down (rp_d) product of a supported type
++                        // takes mx-llama.cpp's repacked GEMM, each on its own (IQ4_NL; the GSQ-RCO IQ3_S file's IQ3_XXS /
++                        // IQ2_S / IQ3_S gate/up decoded to int8 rows by the gather); its group slots hold the repacked layout (written by the
++                        // gather, slot_gu / slot_d bytes apart), the other product's stay GGUF for MMQ, and the resident
++                        // experts stay GGUF.  The main path only: the peer paths above keep MMQ, and so does a direct
++                        // layer (CUDA's pointer tables; none on gfx906).
++                        const bool rp_ok = use_mmq && lay.native && !direct && !lay.fmt[(size_t) l].tail_off && rp::enabled();
++                        const bool rp_gu = rp_ok && rp::supported(mmq_gt, 1280, N);
++                        const bool rp_d = rp_ok && rp::supported(mmq_dt, N, 640);
++                        const bool rp_main = rp_gu || rp_d;
++                        const size_t slot_gu = rp_gu ? rp::matrix_bytes(mmq_gt, 1280, N) : mmq_gub;
++                        const size_t slot_d = rp_d ? rp::matrix_bytes(mmq_dt, N, 640) : mmq_db;
++                        static const bool rp_check = std::getenv("STRATA_PF_RP_CHECK") != nullptr;
++                        if (rp_main && rp_check && !m.rpc_gu) {   // the largest slots of any layer (gate/up types vary)
++                            cudaMalloc((void**) &m.rpc_gu, MMQ_GROUP * mmq_plan().gu_max + MMQ_TAIL);
++                            cudaMalloc((void**) &m.rpc_d, MMQ_GROUP * mmq_plan().d_max + MMQ_TAIL);
++                        }
++                        // compare `nr` rows of `ld` floats: the repacked product's (dev_rp) and MMQ's (dev_mmq)
++                        auto rp_compare = [&](const char* what, const float* dev_rp, const float* dev_mmq, int64_t nr_, int64_t ld,
++                                              int ngx_, int64_t maxr_, size_t gidx) {
++                            cudaStreamSynchronize(m.cs);
++                            std::vector<float> a((size_t) (nr_ * ld)), b(a.size());
++                            cudaMemcpy(a.data(), dev_rp, a.size() * 4, cudaMemcpyDeviceToHost);
++                            cudaMemcpy(b.data(), dev_mmq, b.size() * 4, cudaMemcpyDeviceToHost);
++                            size_t bad = 0, first = 0; double amax = 0, dmax = 0;
++                            for (size_t i = 0; i < a.size(); ++i) {
++                                amax = std::max(amax, (double) std::fabs(b[i]));
++                                if (std::memcmp(&a[i], &b[i], 4) != 0) { if (!bad) first = i; ++bad; dmax = std::max(dmax, (double) std::fabs(a[i] - b[i])); }
++                            }
++                            ++m.rpc_groups;
++                            if (bad && m.rpc_bad++ < 40)
++                                std::fprintf(stderr, "rp check: layer %lld group %zu %s: ngx %d rows %lld maxr %lld - %zu of %zu differ, "
++                                             "max |d| %.3g of max %.3g, first row %zu col %zu: rp %.6g mmq %.6g\n", (long long) l, gidx, what,
++                                             ngx_, (long long) nr_, (long long) maxr_, bad, a.size(), dmax, amax, first / (size_t) ld,
++                                             first % (size_t) ld, a[first], b[first]);
++                        };
+                         mmq::WeightTab tgu, td;
+                         mmq::GuardTab gd;
+                         int ns = 0;
+@@ -6656,7 +6722,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             } else
+ #endif
+                             // NVFP4: each expert's scales go next to its group slot in the same launch
+-                            if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
++                            if (rp_main && rp_check && !mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.rpc_gu,
++                                                                                  mmq_gub, m.rpc_d, mmq_db, m.cs, 0, nullptr, zero))
++                                for (int i = gg.first; i < gg.n; ++i)
++                                    mmq::gather_native(gg.blob[i], gg.blob[i] + f.up_off, mmq_gub / 2, gg.blob[i] + f.down_off, mmq_db,
++                                                       m.rpc_gu + i * mmq_gub, m.rpc_d + i * mmq_db, m.cs, nullptr, nullptr,
++                                                       i + 1 == gg.n ? zero : 0);
++                            if (rp_main) {
++                                // the GGUF part (if any) through the plain group gather, then the repacked part(s)
++                                if (!rp_gu || !rp_d) {
++                                    const size_t ga = rp_gu ? 0 : mmq_gub / 2, gd = rp_d ? 0 : mmq_db;
++                                    if (!mmq::gather_native_group(gg, f.up_off, ga, f.down_off, gd, m.grp_gu, slot_gu, m.grp_d,
++                                                                  slot_d, m.cs, 0, nullptr, zero))
++                                        for (int i = gg.first; i < gg.n; ++i)
++                                            mmq::gather_native(gg.blob[i], gg.blob[i] + f.up_off, ga, gg.blob[i] + f.down_off, gd,
++                                                               m.grp_gu + i * slot_gu, m.grp_d + i * slot_d, m.cs, nullptr,
++                                                               nullptr, i + 1 == gg.n ? zero : 0);
++                                }
++                                rp::gather_group(gg, mmq_gt, f.up_off, f.down_off, N, 640, rp_gu ? m.grp_gu : nullptr, slot_gu,
++                                                 rp_d ? m.grp_d : nullptr, slot_d, m.cs);
++                            } else if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
+                                                           m.grp_d, mmq_db, m.cs, f.tail_off,
+                                                           f.tail_off ? m.grp_tail : nullptr, zero)) {
+                                 for (int i = gg.first; i < gg.n; ++i) {   // not 16-byte aligned: one at a time
+@@ -6769,6 +6854,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                     if (!last_of_group) return true;
+                                     flush(MMQ_TAIL);
+                                     gg = mmq::GatherGroup{};
++                                } else if (rp_main) {
++                                    const auto& f = lay.fmt[(size_t) l];
++                                    mmq::GatherGroup one;
++                                    one.blob[q] = blob_dev;
++                                    one.first = (int) q;
++                                    one.n = (int) q + 1;
++                                    if (!rp_gu || !rp_d)
++                                        mmq::gather_native(blob_dev, blob_dev + f.up_off, rp_gu ? 0 : mmq_gub / 2, blob_dev + f.down_off,
++                                                           rp_d ? 0 : mmq_db, m.grp_gu + q * slot_gu, m.grp_d + q * slot_d, m.cs,
++                                                           nullptr, nullptr, last_of_group ? MMQ_TAIL : 0);
++                                    rp::gather_group(one, mmq_gt, f.up_off, f.down_off, N, 640, rp_gu ? m.grp_gu : nullptr, slot_gu,
++                                                     rp_d ? m.grp_d : nullptr, slot_d, m.cs);
++                                    if (rp_check)
++                                        mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off, mmq_db,
++                                                           m.rpc_gu + q * mmq_gub, m.rpc_d + q * mmq_db, m.cs, nullptr, nullptr,
++                                                           last_of_group ? MMQ_TAIL : 0);
+                                 } else if (lay.native) {
+                                     const auto& f = lay.fmt[(size_t) l];
+ #if STRATA_EXPERT_NIBBLE_BUILT
+@@ -6873,12 +6974,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                                     ns ? m.grp_d + (size_t) ns * mmq_db : nullptr, MMQ_TAIL, m.cs);
+                                 }
+                                 mmq::Product gu;
+-                                gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
++                                gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = slot_gu;
+                                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
+                                 gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
+                                 gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
+                                 if (direct) gu.tab = &tgu;
+-                                m.mmq_ctx->run(gu, m.cs);
++                                if (rp_main && !m.rp_ctx) m.rp_ctx = std::make_unique<rp::Context>();
++                                if (rp_gu) m.rp_ctx->run(gu, m.cs);
++                                else m.mmq_ctx->run(gu, m.cs);
++                                if (rp_gu && rp_check) {
++                                    if ((size_t) (nr * 1280) > m.rpc_out_cap) {
++                                        if (m.rpc_out) cudaFree(m.rpc_out);
++                                        m.rpc_out_cap = (size_t) (nr * N) > (size_t) (nr * 1280) ? (size_t) (nr * N) : (size_t) (nr * 1280);
++                                        cudaMalloc((void**) &m.rpc_out, m.rpc_out_cap * 4);
++                                    }
++                                    mmq::Product c = gu;
++                                    c.w = m.rpc_gu; c.expert_bytes = mmq_gub; c.dst = m.rpc_out - r0 * 1280;
++                                    m.mmq_ctx->run(c, m.cs);
++                                    rp_compare("gate/up", m.GU + r0 * 1280, m.rpc_out, nr, 1280, ngx, maxr, g);
++                                }
+                                 if (lay.native && lay.fmt[(size_t) l].tail_off)   // gate/up scales applied as read
+                                     mmq::swiglu_scaled(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, m.bounds_dev + j0, ngx,
+                                                        m.grp_tail, r0, m.cs);
+@@ -6889,13 +7003,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 pt.mark(kPfGemmD, cs);
+                                 mmq::quantize(m.H + r0 * kFF, nullptr, m.Hq, mmq_dt, kFF, kFF, nr, m.cs, m.Hscale);
+                                 mmq::Product dn;
+-                                dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
++                                dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = slot_d;
+                                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
+                                 dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
+                                 dn.ld_dst = N;
+                                 dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
+                                 if (direct) dn.tab = &td;
+-                                m.mmq_ctx->run(dn, m.cs);
++                                if (rp_d) m.rp_ctx->run(dn, m.cs);
++                                else m.mmq_ctx->run(dn, m.cs);
++                                if (rp_d && rp_check) {
++                                    if ((size_t) (nr * N) > m.rpc_out_cap) {
++                                        if (m.rpc_out) cudaFree(m.rpc_out);
++                                        m.rpc_out_cap = (size_t) (nr * N);
++                                        cudaMalloc((void**) &m.rpc_out, m.rpc_out_cap * 4);
++                                    }
++                                    mmq::Product c = dn;
++                                    c.w = m.rpc_d; c.expert_bytes = mmq_db; c.dst = m.rpc_out;
++                                    m.mmq_ctx->run(c, m.cs);
++                                    rp_compare("down", m.Dm + r0 * N, m.rpc_out, nr, N, ngx, maxr, g);
++                                    if (m.rpc_groups % 2000 == 0)
++                                        std::fprintf(stderr, "rp check: %lld products compared, %lld differ\n", m.rpc_groups, m.rpc_bad);
++                                }
+                                 if (lay.native && lay.fmt[(size_t) l].tail_off)   // s_down: applied by the combine
+                                     mmq::down_row_scales(m.row_sd + r0, dn.bounds, ngx, m.grp_tail, nr, m.cs);
+                                 if (direct) {
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 76ea52373..e2592901a 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -3602,6 +3602,14 @@ int main(int argc, char** argv) {
+                 std::fprintf(stderr, "strata trace: kfd quiet: GPU_PINNED_MIN_XFER_SIZE=%s (pageable copies staged by the runtime)\n", v);
+         }
+     }
++#endif
++#if defined(STRATA_HIP_GFX906) && !defined(_WIN32)
++    // gfx906: the prompt path measured on MI50 (GFX906.md) is on by default; =0 turns each part off
++    setenv("STRATA_PF_RP", "1", 0);            // MoE expert products through the repacked GEMM
++    setenv("STRATA_DENSE_MMQ", "1", 0);        // dense projections through int8 MMQ (K/V stay FP16)
++    setenv("STRATA_MMQ_KQ", "1", 0);           // the K-quant MMQ kernels for the dense Q5_K / Q6_K weights
++    setenv("STRATA_DENSE_RP", "1", 0);         // dense products through the repacked GEMM where it has the type
++    setenv("STRATA_HIP_PROMPT_F16", "1", 0);   // the prompt's 16-bit GEMMs in FP16
+ #endif
+     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
+     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
+diff --git a/third_party/strata-ggml/ggml/src/ggml-cuda/vendors/hip.h b/third_party/strata-ggml/ggml/src/ggml-cuda/vendors/hip.h
+index 48d4eb2ce..e23f64976 100644
+--- a/third_party/strata-ggml/ggml/src/ggml-cuda/vendors/hip.h
++++ b/third_party/strata-ggml/ggml/src/ggml-cuda/vendors/hip.h
+@@ -256,6 +256,10 @@ typedef __hip_fp8_e4m3 __nv_fp8_e4m3;
+ 
+ typedef int8_t int8x4_t __attribute__((ext_vector_type(4)));
+ typedef uint8_t uint8x4_t __attribute__((ext_vector_type(4)));
++// graft: strata_hip.h (force-included on the gfx906 compat build) provides these four as macros; skip the
++// definitions when it is in play.  A plain #ifndef sees function-like macros too, and a normal ggml-only build
++// (no strata_hip.h) keeps the definitions below unchanged.
++#ifndef __vsubss4
+ static __device__ __forceinline__ int __vsubss4(const int a, const int b) {
+     const int8x4_t va = reinterpret_cast<const int8x4_t&>(a);
+     const int8x4_t vb = reinterpret_cast<const int8x4_t&>(b);
+@@ -303,3 +307,4 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
+     }
+     return c;
+ }
++#endif  // __vsubss4 (graft: strata_hip.h macro guard)

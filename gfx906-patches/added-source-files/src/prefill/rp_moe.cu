@@ -55,6 +55,57 @@ struct GroupBlobs {
     const uint8_t* blob[mmq::kGatherGroupMax];
 };
 
+// The group gather for Q8_0 experts (the MI50 Q8_0 prompt path): blockIdx.y = expert (from `first`), one thread per
+// 32-value block of its gate, up and down rows, each GGUF block (2 B f16 d + 32 B qs) into the repacked layout -
+// the same stores as repack_q8_0_kernel (rp/repack-convert.cuh): the qs byte run to the de-aliased qs plane, the
+// two scale bytes to the f16 plane after it.  A part whose destination is null is not written (its type gathers
+// elsewhere, or stays GGUF for MMQ).
+__global__ void gather_group_q8_0_kernel(GroupBlobs gb, int first, int64_t up_off, int64_t down_off, int64_t n_embd,
+                                         int64_t n_ff, uint8_t* __restrict__ gu_dst, size_t gu_stride,
+                                         uint8_t* __restrict__ d_dst, size_t d_stride) {
+    const int q = first + (int) blockIdx.y;
+    const uint8_t* blob = gb.blob[q];
+    const int64_t nb_gu = n_embd / 32, nb_d = n_ff / 32;
+    const int64_t n_gu = gu_dst ? 2 * n_ff * nb_gu : 0, total = n_gu + (d_dst ? n_embd * nb_d : 0);
+    const int64_t qs_gu = repack_qs_row_stride(GGML_TYPE_Q8_0, n_embd), qs_d = repack_qs_row_stride(GGML_TYPE_Q8_0, n_ff);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x * blockDim.x) {
+        const uint8_t* sb;
+        uint8_t* m;
+        int64_t row, blk, nb, qs_str, rows;
+        if (i < n_gu) {   // gate rows [0, n_ff) from +0, up rows [n_ff, 2 n_ff) from +up_off
+            row = i / nb_gu; blk = i % nb_gu; nb = nb_gu; qs_str = qs_gu; rows = 2 * n_ff;
+            sb = row < n_ff ? blob + (size_t) (row * nb_gu + blk) * 34
+                            : blob + up_off + (size_t) ((row - n_ff) * nb_gu + blk) * 34;
+            m = gu_dst + (size_t) q * gu_stride;
+        } else {
+            const int64_t j = i - n_gu;
+            row = j / nb_d; blk = j % nb_d; nb = nb_d; qs_str = qs_d; rows = n_embd;
+            sb = blob + down_off + (size_t) (row * nb_d + blk) * 34;
+            m = d_dst + (size_t) q * d_stride;
+        }
+        uint8_t* d_qs = m + (size_t) row * qs_str + (size_t) blk * 32;
+        uint8_t* d_d = m + (size_t) rows * qs_str + (size_t) (row * nb + blk) * 2;
+#pragma unroll
+        for (int k = 0; k < 32; k++) d_qs[k] = sb[2 + k];
+        d_d[0] = sb[0];
+        d_d[1] = sb[1];
+    }
+}
+
+void launch_gather_q8_0(const mmq::GatherGroup& g, size_t up_off, size_t down_off, int64_t n_embd, int64_t n_ff,
+                        void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, cudaStream_t s) {
+    if (g.first < 0 || g.n <= g.first || g.n > mmq::kGatherGroupMax) return;
+    GroupBlobs gb{};
+    for (int q = g.first; q < g.n; ++q) gb.blob[q] = g.blob[q];
+    const int64_t total = (gu_dst ? 2 * n_ff * (n_embd / 32) : 0) + (d_dst ? n_embd * (n_ff / 32) : 0);
+    if (total == 0) return;
+    const unsigned gx = (unsigned) std::min<int64_t>((total + 255) / 256, 1024);
+    gather_group_q8_0_kernel<<<dim3(gx, (unsigned) (g.n - g.first)), 256, 0, s>>>(
+        gb, g.first, (int64_t) up_off, (int64_t) down_off, n_embd, n_ff, (uint8_t*) gu_dst, gu_stride, (uint8_t*) d_dst,
+        d_stride);
+    ck(cudaGetLastError(), "gather_group_q8_0");
+}
+
 // The group gather: blockIdx.y = expert (from `first`), one thread per 32-value block of its gate, up and down rows,
 // each into its repacked matrix (the same stores as repack_iq4nl_kernel).
 __global__ void gather_group_iq4nl_kernel(GroupBlobs gb, int first, int64_t up_off, int64_t down_off, int64_t n_embd,
@@ -170,6 +221,9 @@ bool dense_enabled() {
 bool supported(int t, int64_t w_rows, int64_t w_cols) {
     if (w_rows % MMQ_RP_Q8_BM != 0) return false;
     if (t == GGML_TYPE_IQ4_NL) return w_cols % 128 == 0;
+    // Q8_0 experts (Qwen3.8-Flash-Next Q8_0): the same repacked GEMM the dense path already runs for Q8_0
+    // (dense_supported), gathered by gather_group_q8_0_kernel below; the product is the MMQ q8_0 one's, bitwise.
+    if (t == GGML_TYPE_Q8_0) return w_cols % 128 == 0;
     return is_iq3(t) && iq3_on(t) && w_cols % 256 == 0;
 }
 
@@ -278,6 +332,10 @@ void gather_group_gu(const mmq::GatherGroup& g, int gu_type, size_t up_off, int6
         gather_group_iq4nl(g, up_off, 0, n_embd, n_ff, gu_dst, gu_stride, nullptr, 0, stream);
         return;
     }
+    if (gu_type == GGML_TYPE_Q8_0) {
+        launch_gather_q8_0(g, up_off, 0, n_embd, n_ff, gu_dst, gu_stride, nullptr, 0, (cudaStream_t) stream);
+        return;
+    }
     GroupBlobs gb{};
     for (int q = g.first; q < g.n; ++q) gb.blob[q] = g.blob[q];
     const int64_t total = 2 * n_ff * (n_embd / 32);
@@ -306,8 +364,19 @@ void gather_group_gu(const mmq::GatherGroup& g, int gu_type, size_t up_off, int6
     ck(cudaGetLastError(), "gather_group_gu");
 }
 
-void gather_group(const mmq::GatherGroup& g, int gu_type, size_t up_off, size_t down_off, int64_t n_embd, int64_t n_ff,
-                  void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream) {
+void gather_group(const mmq::GatherGroup& g, int gu_type, int dt, size_t up_off, size_t down_off, int64_t n_embd,
+                  int64_t n_ff, void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream) {
+    if (gu_type == GGML_TYPE_Q8_0 || dt == GGML_TYPE_Q8_0) {
+        // the Q8_0 part(s) in one launch (a null destination is skipped), the other part by its own kernel
+        launch_gather_q8_0(g, up_off, down_off, n_embd, n_ff,
+                           gu_type == GGML_TYPE_Q8_0 ? gu_dst : nullptr, gu_stride,
+                           dt == GGML_TYPE_Q8_0 ? d_dst : nullptr, d_stride, (cudaStream_t) stream);
+        if (gu_dst && gu_type != GGML_TYPE_Q8_0)
+            gather_group_gu(g, gu_type, up_off, n_embd, n_ff, gu_dst, gu_stride, stream);
+        if (d_dst && dt != GGML_TYPE_Q8_0)
+            gather_group_iq4nl(g, up_off, down_off, n_embd, n_ff, nullptr, 0, d_dst, d_stride, stream);
+        return;
+    }
     if (gu_dst && gu_type != GGML_TYPE_IQ4_NL) {   // a codebook gate/up: its own gather, the down (if any) IQ4_NL's
         gather_group_gu(g, gu_type, up_off, n_embd, n_ff, gu_dst, gu_stride, stream);
         gu_dst = nullptr;
@@ -393,7 +462,7 @@ bool dense_supported(int, int64_t, int64_t) { return false; }
 void repack(int, const void*, size_t, void*, size_t, int64_t, int64_t, int, void*) {}
 void gather_group_iq4nl(const mmq::GatherGroup&, size_t, size_t, int64_t, int64_t, void*, size_t, void*, size_t, void*) {}
 void gather_group_gu(const mmq::GatherGroup&, int, size_t, int64_t, int64_t, void*, size_t, void*) {}
-void gather_group(const mmq::GatherGroup&, int, size_t, size_t, int64_t, int64_t, void*, size_t, void*, size_t, void*) {}
+void gather_group(const mmq::GatherGroup&, int, int, size_t, size_t, int64_t, int64_t, void*, size_t, void*, size_t, void*) {}
 Context::~Context() {}
 void Context::run(const mmq::Product&, void*) {}
 

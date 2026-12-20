@@ -23,7 +23,8 @@ bool dense_enabled();
 /// STRATA_PF_RP=1 or 2: the group buffers are sized for repacked slots (2: sized so, products still MMQ - the A/B
 /// that separates the GEMM from the memory plan's change).
 bool sized();
-/// The expert path's repacked GEMM covers this ggml type and shape: IQ4_NL (cols a multiple of 128), and the codebook
+/// The expert path's repacked GEMM covers this ggml type and shape: IQ4_NL and Q8_0 (cols a multiple of 128; the Q8_0
+/// gather is gather_group below, the product the dense path's, bitwise), and the codebook
 /// gate/up types IQ3_XXS, IQ3_S, IQ2_S (cols a multiple of 256; their gather decodes them to int8 rows and FP32 scales,
 /// rp/repack-iq3.cuh; IQ2_S only with STRATA_PF_RP_IQ3=2, none with 0); rows a multiple of 64.
 bool supported(int ggml_type, int64_t w_rows, int64_t w_cols);
@@ -61,10 +62,11 @@ void gather_group_iq4nl(const mmq::GatherGroup& g, size_t up_off, size_t down_of
 void gather_group_gu(const mmq::GatherGroup& g, int gu_type, size_t up_off, int64_t n_embd, int64_t n_ff, void* gu_dst,
                      size_t gu_stride, void* stream);
 
-/// The group gather for the repacked part(s): gather_group_gu for a codebook gate/up (`gu_type`), then
-/// gather_group_iq4nl for the rest (an IQ4_NL gate/up, the down); a null destination is skipped, as there.
-void gather_group(const mmq::GatherGroup& g, int gu_type, size_t up_off, size_t down_off, int64_t n_embd, int64_t n_ff,
-                  void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
+/// The group gather for the repacked part(s), each part by its type (`gu_type`, `dt`): gather_group_gu for a codebook
+/// gate/up, the Q8_0 parts through gather_group_q8_0_kernel (one launch for both when both are Q8_0), then
+/// gather_group_iq4nl for the rest (an IQ4_NL gate/up, an IQ4_NL down); a null destination is skipped, as there.
+void gather_group(const mmq::GatherGroup& g, int gu_type, int dt, size_t up_off, size_t down_off, int64_t n_embd,
+                  int64_t n_ff, void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 
 /// The repacked GEMM over a group, with mmq::Product's meaning (w / expert_bytes: the repacked matrices; xq, bounds,
 /// ids, total_rows, dst, ld_dst as for mmq::Context::run).  Keeps its small routing scratch (the identity source

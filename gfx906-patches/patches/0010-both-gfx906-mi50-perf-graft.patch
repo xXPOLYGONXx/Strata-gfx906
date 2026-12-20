@@ -7,7 +7,8 @@
 #   them; the hip_compat prelude is force-included into every HIP TU (through CMAKE_HIP_FLAGS, so the dsv41
 #   engine's own target-level -include survives CMake's option dedup).
 #   src/prefill/gemm.cu, include/strata/prefill/gemm.hpp - Gemm::native_mmq (STRATA_DENSE_MMQ=1) and the rp hooks.
-#   src/prefill/prefill.cpp - the MoE prompt products through the repacked GEMM (STRATA_PF_RP=1).
+#   src/prefill/prefill.cpp - the MoE prompt products through the repacked GEMM (STRATA_PF_RP=1), the Q8_0
+#   experts included (rp::gather_group gained the down type).
 #   src/kernels/cuda/native_mmvq.cu, iq_kernels.cu - the wave64 GEMV/MMVQ improvements.
 #   src/program/generate.cpp - the gfx906 prompt-path defaults (all =0-turn-off individual switches).
 #   third_party/.../vendors/hip.h - the __v*4 macro guard against the force-included prelude.
@@ -455,7 +456,7 @@ index c99b4ce5a..f303156b1 100644
 +}  // namespace strata::prefill
 \ No newline at end of file
 diff --git a/src/prefill/prefill.cpp b/src/prefill/prefill.cpp
-index c15145860..1d2647c94 100644
+index c15145860..8b4fd014a 100644
 --- a/src/prefill/prefill.cpp
 +++ b/src/prefill/prefill.cpp
 @@ -75,6 +75,7 @@
@@ -584,13 +585,13 @@ index c15145860..1d2647c94 100644
 +                                                               m.grp_gu + i * slot_gu, m.grp_d + i * slot_d, m.cs, nullptr,
 +                                                               nullptr, i + 1 == gg.n ? zero : 0);
 +                                }
-+                                rp::gather_group(gg, mmq_gt, f.up_off, f.down_off, N, 640, rp_gu ? m.grp_gu : nullptr, slot_gu,
-+                                                 rp_d ? m.grp_d : nullptr, slot_d, m.cs);
++                                rp::gather_group(gg, mmq_gt, mmq_dt, f.up_off, f.down_off, N, 640, rp_gu ? m.grp_gu : nullptr,
++                                                 slot_gu, rp_d ? m.grp_d : nullptr, slot_d, m.cs);
 +                            } else if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
                                                            m.grp_d, mmq_db, m.cs, f.tail_off,
                                                            f.tail_off ? m.grp_tail : nullptr, zero)) {
                                  for (int i = gg.first; i < gg.n; ++i) {   // not 16-byte aligned: one at a time
-@@ -6769,6 +6854,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6769,6 +6854,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      if (!last_of_group) return true;
                                      flush(MMQ_TAIL);
                                      gg = mmq::GatherGroup{};
@@ -604,8 +605,9 @@ index c15145860..1d2647c94 100644
 +                                        mmq::gather_native(blob_dev, blob_dev + f.up_off, rp_gu ? 0 : mmq_gub / 2, blob_dev + f.down_off,
 +                                                           rp_d ? 0 : mmq_db, m.grp_gu + q * slot_gu, m.grp_d + q * slot_d, m.cs,
 +                                                           nullptr, nullptr, last_of_group ? MMQ_TAIL : 0);
-+                                    rp::gather_group(one, mmq_gt, f.up_off, f.down_off, N, 640, rp_gu ? m.grp_gu : nullptr, slot_gu,
-+                                                     rp_d ? m.grp_d : nullptr, slot_d, m.cs);
++                                    rp::gather_group(one, mmq_gt, mmq_dt, f.up_off, f.down_off, N, 640,
++                                                     rp_gu ? m.grp_gu : nullptr, slot_gu, rp_d ? m.grp_d : nullptr, slot_d,
++                                                     m.cs);
 +                                    if (rp_check)
 +                                        mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off, mmq_db,
 +                                                           m.rpc_gu + q * mmq_gub, m.rpc_d + q * mmq_db, m.cs, nullptr, nullptr,
@@ -613,7 +615,7 @@ index c15145860..1d2647c94 100644
                                  } else if (lay.native) {
                                      const auto& f = lay.fmt[(size_t) l];
  #if STRATA_EXPERT_NIBBLE_BUILT
-@@ -6873,12 +6974,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6873,12 +6975,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                      ns ? m.grp_d + (size_t) ns * mmq_db : nullptr, MMQ_TAIL, m.cs);
                                  }
                                  mmq::Product gu;
@@ -641,7 +643,7 @@ index c15145860..1d2647c94 100644
                                  if (lay.native && lay.fmt[(size_t) l].tail_off)   // gate/up scales applied as read
                                      mmq::swiglu_scaled(m.GU + r0 * kFF2, m.H + r0 * kFF, nr, kFF, m.bounds_dev + j0, ngx,
                                                         m.grp_tail, r0, m.cs);
-@@ -6889,13 +7003,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -6889,13 +7004,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                  pt.mark(kPfGemmD, cs);
                                  mmq::quantize(m.H + r0 * kFF, nullptr, m.Hq, mmq_dt, kFF, kFF, nr, m.cs, m.Hscale);
                                  mmq::Product dn;

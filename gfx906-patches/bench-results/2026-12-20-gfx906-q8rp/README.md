@@ -47,6 +47,35 @@ product is the MMQ q8_0 product's, bitwise, as the dense path's already was.
 - Decode is unmoved by everything above (~49 t/s): it is bandwidth-bound (the repo's own
   microbenchmark: 76% of HBM peak) and these changes are prefill-side.
 
+## What the branch keeps (and what it dropped)
+
+Only what measured, on this host:
+
+- **Kept:** the MMQ/rp build wiring, the dense rp/MMQ path (+20% measured), the Q8_0 expert repack
+  (+29%), the compat mappings and the prelude force-include the stack needs to compile.
+- **Dropped:** the graft's decode-side hunks (`native_mmvq.cu` MMVQ wave-R + Q6K decode traits,
+  the `gu_ipb` helper in `iq_kernels.cu`, the parity-test list) — decode measured level (~49 t/s)
+  with and without them on every configuration, and none of them is on the prefill path. The
+  image rebuild after the revert re-measured the same prefill (see below).
+- **`PREFILL=1024` is now the run config's default for the Flash-Next shape** (48 layers / 512
+  experts, read from the GGUF header; `generate-run-config.py`'s `gguf_shape`). Other geometries
+  keep 512 — Qwen4-35B is tuned lower on other hosts — and `PREFILL` still overrides.
+
+## How this translates to other models (Qwen4-35B and friends)
+
+The engine binary is built for **one compiled geometry** (`-DSTRATA_GEOMETRY`, default
+`flash_next`; `include/strata/core/geometry.hpp`). This image's `strata` engine is therefore a
+Flash-Next engine: Qwen4-35B-A3B (also `qwen4exp`, but the `q4_lite` shape — 40/41 layers, 256
+experts, hidden 2048, ff 512) needs its own `-DSTRATA_GEOMETRY=q4_lite` build, the way the
+0.2.34-based `gfx906-inkling` branch carries `strata-q4lite`. On such a build the Q8_0 expert
+repack's shape gates would pass (Qwen4's gate/up [1024, 2048] and down [2048, 512] are multiples
+of 64 rows / 128 columns) and the same machinery should apply — **unverified here**; note the rp
+routing lines carry the compiled geometry's `1280`/`640` literals (the graft's Flash-Next shapes,
+which equal `kFF2`/`kFF` in a default build), so a q4_lite build must be checked against them
+before trusting the path. UD-Q4_K_XL Flash-Next gets the dense levers only (its Q4_K experts stay
+on MMQ; PR #5361 measured repacked Q4_K slower than MMQ). Qwen3.8-27B (dense, `qwen35`) has no
+expert path to change.
+
 ## What this says about the remaining gap
 
 At 1205 t/s the 8K prefill is ~10 TFLOP/s of useful arithmetic ≈ 18% of the 4-card FP32 peak —
@@ -59,6 +88,11 @@ quantize+gather fuse and the resident-sort experiments were not pursued this rou
 
 ```sh
 gfx906-patches/build-image.sh                      # the branch's tree; -> strata-gfx906:0.2.15
-# serve the Q8_0 set on 4 cards with PREFILL=1024 CONTEXT=16384 (or 8192 for the 1.9K shape),
+# serve the Q8_0 set on 4 cards (the run config now defaults PREFILL=1024 for the Flash-Next shape),
 # MTP on; correctness: STRATA_PF_RP_CHECK=1 and read "rp check: N products compared, 0 differ"
 ```
+
+After the decode-hunk revert (`strata-gfx906:0.2.15-mi50lean`) the 8K shape re-measured inside the
+run-to-run spread — medians 1143.6 and 1174.5 in two sessions, against 1205 for the pre-revert
+image and a 1098–1207 band the same configuration has shown across sessions; decode level
+(47.9 / 47.1 vs 49.4). The revert touched nothing the prefill path reads.

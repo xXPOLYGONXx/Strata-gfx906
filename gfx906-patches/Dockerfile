@@ -273,9 +273,14 @@ RUN set -eu; \
            HIP_DEVICE_LIB_PATH="$STRATA_ROCM_DEVICE_LIBS" \
            ROCM_PATH="$ROCM_ROOT" \
            PATH="$STRATA_HIP_LLVM_BIN:$ROCM_ROOT/bin:$PATH"; \
+    # -DSTRATA_MMQ=ON is the MI50 performance graft (patches/0010): llama.cpp's MMQ prompt kernels - the tree's own
+    # re-vendored ggml-cuda subset (engine/third_party/strata-ggml, MIT, whose vendors/hip.h carries the graft's
+    # macro guard) - plus the rp repacked-GEMM prompt path (engine/src/prefill/rp_moe.cu) beside them.  The q4_lite
+    # engine below stays without it: the graft's expert routing carries the Flash-Next geometry's shapes.
     if ! cmake -S /src/strata/engine -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DSTRATA_HIP_GFX906=ON \
+        -DSTRATA_MMQ=ON \
         -DSTRATA_ENABLE_HIP=OFF \
         -DSTRATA_BUILD_DSV41=ON \
         -DSTRATA_BUILD_INKLING=ON \
@@ -407,6 +412,8 @@ RUN set -eu; \
         echo "---- the q4_lite build failed; its last lines ----" >&2; \
         { grep -n -E 'error:|FAILED:' /build-q4-build.log || true; } | head -20 >&2; \
         { tail -40 /build-q4-build.log || true; } >&2; \
+        echo "---- rp_moe.cu.o: ggml_abort symbols (link diagnosis) ----" >&2; \
+        { find /build-q4 -name 'rp_moe.cu.o' -exec nm {} + 2>/dev/null | grep -i 'ggml_abort' || echo "(no rp_moe.cu.o, or no ggml_abort symbol in it)"; } >&2; \
         exit "$status"; \
     fi; \
     test -x /build-q4/strata; \

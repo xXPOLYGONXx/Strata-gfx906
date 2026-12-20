@@ -26,6 +26,19 @@ slower — the medians below are of the full three-run sequences.
 | graft, defaults on | 530.2 / 523.9 | 49.1 / 49.4 |
 | graft binary, all switches `=0` | 442.2 / 441.5 | 49.8 / 50.0 |
 
+### Qwen3.8-Flash-Next Q8_0, 8K-token prompts (the platinum measurement shape), 4 cards, `CONTEXT=16384`
+
+| config | prefill median (tok/s) | decode median (tok/s) |
+| --- | --- | --- |
+| baseline (`main`) | 720.3 (696.2, 720.3, 734.2) | 48.2 |
+| graft, defaults on | **765.0** (699.3, 770.4, 765.0) — **+6%** | 49.4 |
+
+The graft's prefill advantage is prompt-length dependent: −3% at ~1.9K tokens (the table above), +6%
+steady-state at 7764 tokens. The baseline's 720 at 8K lands on PR #5361's own "before" figure
+(725 t/s pp8K) — the ecosystem's starting point matches; the graft's "after" (1250–1305) does not
+reproduce here because it was measured on UD-IQ4_XS, where the expert products themselves run
+through the rp repacked GEMM (below), plus their PPTable/memclock/NUMA envelope and clang 24.
+
 ### Qwen3.8-Flash-Next UD-Q4_K_XL (the mixed-quant set), 4 cards
 
 | config | prefill median (tok/s) | decode median (tok/s) |
@@ -35,9 +48,9 @@ slower — the medians below are of the full three-run sequences.
 
 ## What the numbers say
 
-- **No gain, a small prefill cost.** Graft-on sits ~3% under the baseline on Q8_0 prefill
-  (steady-state runs 524–534 vs 539–549) and is level on decode; on UD-Q4_K_XL it is level-to-worse
-  with more variance. Neither survives as a win.
+- **Prompt-length dependent.** At ~1.9K-token prompts graft-on sits ~3% under the baseline; at the
+  platinum measurement shape (8K-token prompts) it is **+6%** (765 vs 720) with decode level. The
+  rp stack's per-chunk costs amortize over a longer prompt.
 - **The repack path works — it just has nothing to beat here.** The engine log confirms the graft is
   live (`prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)`, `dense projections through the repacked
   GEMM (STRATA_DENSE_RP=1)`), and within the graft binary the switches are worth +19% prefill
@@ -58,10 +71,12 @@ slower — the medians below are of the full three-run sequences.
 ## Verdict
 
 Ported, built, verified (patch set applies clean; `STRATA_PF_RP`/`STRATA_DENSE_MMQ` strings in the
-binary, absent from the baseline), measured twice on two models: **no performance gain on this
-hardware, so no PR** — the branch stays local as the record of the port. If a UD-IQ4_XS set (or any
-IQ4_NL/IQ3 expert pack) is added to the model dir, the graft's expert path is the one worth
-re-measuring first: that is the configuration its 2x prefill claim was made on.
+binary, absent from the baseline), measured twice on two models at two prompt lengths: **a +6%
+steady-state prefill gain at 8K tokens on Q8_0, −3% at ~1.9K, level on decode, level-to-worse on
+UD-Q4_K_XL** — far of the 2x the platinum release claims, because that claim lives in the expert
+path (UD-IQ4_XS packs) this host has no model for. The branch stays local as the record of the port.
+If a UD-IQ4_XS set (or any IQ4_NL/IQ3 expert pack) is added to the model dir, the graft's expert
+path is the one worth re-measuring first: that is the configuration its 2x prefill claim was made on.
 
 ## Reproduce
 

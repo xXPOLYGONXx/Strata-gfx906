@@ -308,6 +308,13 @@ cmd_serve() {
                 STRATA_GFX906_ATTN_REDUCE12=0
                 export STRATA_GFX906_ATTN_REDUCE12
             fi
+            if [ -z "${SPEC:-}" ]; then
+                SPEC=4
+                export SPEC
+                say "[i] q4_lite shape: SPEC=4 (measured 2026-12-22 on 2x MI50: decode median 71.6-72.1 tok/s over three"
+                say "    within-instance probe rounds, never below 71.6, against the default 3's 66-73; the suffix"
+                say "    drafts' higher accepted-token rate amortizes the window's weight reads. Set SPEC to compare.)"
+            fi
             say "[i] q4_lite shape: the gfx906 attention switches are off unless you set them (they are tuned for Flash-Next)"
         fi
     fi

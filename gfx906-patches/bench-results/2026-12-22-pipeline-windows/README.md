@@ -1,5 +1,14 @@
 # gfx906, 2026-12-22 — `--pipeline-windows 2`: a real +25% that trades away bitwise identity (parked)
 
+> **UPDATE — branch `gfx906-pipeline-perf` ships this.** The bitwise standard was relaxed for
+> throughput on that branch (maintainer's call): `--pipeline-windows 2` + the MTP drafter are now the
+> q4_lite default, gated on the draft layer being present (`/data/mtp/rt`); without it the engine falls
+> back to the bitwise baseline and says why. Re-measured 2026-12-22 with alternating 3-round 5x512-token
+> medians (new entrypoint mounted over `0.2.36-r2`, one image serving both arms): **base median 76.1 vs
+> pipe median 94.1 tok/s (+24%)**, pipe>base 3/3 rounds, and the worst pipe run (88.7) beats the best base
+> run (79.6). The "parked" decision below is kept as the record of the bitwise-era finding; setting
+> `PIPELINE_WINDOWS_2=0` still restores the bitwise baseline exactly.
+
 The production breadcrumbs (`../2026-12-22-production-breadcrumbs/`) showed each GPU ~47% busy: the
 two stages of the layer split run *sequentially* (stage 1 needs stage 0's output), so each card idles
 half of every window. The engine already has a feature for exactly this — `--pipeline-windows`, which

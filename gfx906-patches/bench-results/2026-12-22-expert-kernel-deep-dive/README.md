@@ -141,3 +141,64 @@ optimal; the earlier sweep was correct; the noisy serve A/B was mode-luck.**
   pinning (`gfx906-patches/gpu-performance-mode.sh --set`) to resolve <10% effects;
   the micro-bench (with the container flags above) is the reliable instrument and
   should be the first line of any expert-kernel change.
+
+---
+
+## Addendum — the GRP_NC=1 experiment ("from-scratch kernel", option a)
+
+Following the RG=8 verdict, the other axis the plan proposes was tried: making
+`GRP_NC` (tokens per weight load) tunable and testing **GRP_NC=1**, which removes
+the dead-accumulator waste for small-n groups. Production decode spreads a W-token
+window's top-8 routing over ~23 experts → mostly **n=1** groups, but the hardcoded
+`GRP_NC=4` forces `tsum<16>`/`tsum<8>` reductions where `tsum<4>`/`tsum<2>` would
+suffice.
+
+### Change
+
+Templated `GRP_NC` → `GN` on `s27_gu_kernel` / `s27_down_kernel` / `s27_launch`
+and the `S27_SWEEP`/`S27_RDV` macros, gated by `STRATA_GFX906_EXPERT_V2=1`
+(GN=1, else GN=4). `RPW` (rows-per-warp, `STRATA_V2K_RG`/`RD`) is orthogonal.
+It is work-assignment only — no output's kbx→lane partition, `apply`, or epilogue
+changes — so it was expected to be bitwise-neutral.
+
+### Results (Qwen4-35B-A3B-Q8_0 layer 0, G=32, FNV output hash)
+
+| n (tokens/group) | GN=4 hash | GN=4 all | GN=1 hash | GN=1 all | bitwise? |
+|---|---|---|---|---|---|
+| 1 | `3aeae790…` | 246.9 µs | `3aeae790…` | **234.1 µs (-5%)** | ✅ |
+| 2 | `f5c4c903…` | 256.3 µs | `eabe1701…` | 444.0 µs (+73%) | ❌ |
+| 3 | `00d2b826…` | 266.3 µs | `22fce235…` | 658.9 µs (+147%) | ❌ |
+| 4 | `35dda806…` | 284.7 µs | `f0c0df5f…` | 885.7 µs (+211%) | ❌ |
+
+### Why it is a dead end for this workload
+
+1. **Bitwise only at n=1.** GN=1 matches the reference hash at n=1 but diverges at
+   n≥2 (reproducible; the exact mechanism — a subtle P-dependence in the tsum
+   halving vs. the multi-token activation/clamp path — was not isolated). So GN=1
+   is safe only when *every* group is n=1.
+2. **Production decode is not all-n=1.** A SPEC=3 verify window routes W×8
+   (token, expert) pairs over 256 experts; hot experts get n≥2. GN=1 would emit
+   non-bitwise output for those groups.
+3. **GN=1 is 1.7-2.5× slower for n≥2 anyway** — it reloads the expert weights once
+   per token instead of once per ≤4-token chunk.
+4. **RPW=8 is itself non-bitwise** (GN=1 rg8/rd8 diverges even at n=1) — a
+   pre-existing defect in the 0006 sweep's RG=8 path, which had only been validated
+   trivially (-1 vs -1). Another reason RG=8/RD=8 cannot ship.
+
+### Verdict
+
+- **GRP_NC=1 door closed.** It wins only the pure n=1 case (W=1 decode, no spec),
+  which this workload does not run; it is non-bitwise and slower for the n≥2 groups
+  that SPEC decode produces.
+- **No bitwise-safe expert-kernel win exists for the production decode.** The
+  current config (GN=4, RG=4, RD=2) is optimal among every bitwise-safe variant
+  tested (RG/RD sweeps, GRP_NC=1). At n=1 the expert GEMM sits at 59% (gu) / 30%
+  (down) of the 772 GB/s roof; the down kernel's 30% is short-K latency that only a
+  from-scratch LDS-staging kernel could address — and that kernel would have to
+  reproduce the epilogue bit-for-bit *and* beat GN=4's weight reuse at n≥2.
+- **The expert kernel is not the decode bottleneck.** Per the production profile,
+  experts (VRAM hits) are ~1.7 ms of a ~15.5 ms stage; HC (3.44 ms) and QSA (2.5 ms)
+  are larger, and the structural ~50% GPU idle (sequential layer-split stages)
+  dwarfs both. The plan's "3.6% of the dp4a ceiling / 36.2 TOPS" headline is the
+  *prefill / large-batch* regime (T=8, n=8 groups), not single-request decode —
+  prefill runs a different kernel (`moe_fused_iq.cu`).

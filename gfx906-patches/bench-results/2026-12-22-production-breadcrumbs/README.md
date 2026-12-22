@@ -49,9 +49,13 @@ router (~13 GB/s), shared+quant (~83 GB/s) — are ~5-6 ms of every 15.5 ms stag
 launch/occupancy-bound (router 2048->256 = 64 blocks on 36 CUs; HC up 256->8192 similar), exactly the
 "small shapes" row of the dense bench. The fixes, in order of leverage:
 
-1. **Fuse the HC chain** (norm -> down -> up per stream, and the two streams together): 6 launches ->
-   1-2, with the 256-wide intermediate kept on-chip. ~2-3 ms/stage potential.
-2. **Fuse k/v + router** and the QSA small kernels: ~1 ms/stage.
+1. ~~**Fuse the HC chain**~~ — **scoped and closed**: the HC read is `fused_gr.cu` (11k lines), already
+   fused and tuned (gr_norm_fast/gr_up_fast with STRATA_GR_FAST latency hiding, gr_norm_multi/
+   gr_down_multi step-split with a bitwise-identical reduction order, a cp.async staged-read path
+   bit-checked against the plain read at load). The "~52 GB/s" is a fused norm+projection+combine
+   kernel's cost, not a raw small GEMV's; there is no obvious fusion left that upstream has not done.
+2. **Fuse k/v + router** and the QSA small kernels: ~1 ms/stage — the router's topk could join its
+   projection's epilogue (256 outputs fit one block's LDS); ~0.5 ms/stage, moderate bitwise risk.
 3. **Split-K for the small-n_out GEMVs** (router, HC down) to raise block count — needs a reduction
    pass; bitwise-checkable.
 

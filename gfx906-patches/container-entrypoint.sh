@@ -308,6 +308,15 @@ cmd_serve() {
                 STRATA_GFX906_ATTN_REDUCE12=0
                 export STRATA_GFX906_ATTN_REDUCE12
             fi
+            if [ -z "${SPEC:-}" ]; then
+                SPEC=3
+                export SPEC
+                say "[i] q4_lite shape: SPEC=3 (measured 2026-12-22 on 2x MI50 AFTER the wave-kernel R=2 row-blocking"
+                say "    patch: alternating 5x512-token probe medians over three rounds, SPEC=3 78.4 vs SPEC=4 75.4 tok/s."
+                say "    R=2's largest wins sit at T=2-3 (ssm_out/QSA-out 25->51-64% of peak, shared-down 3->21-23%), and"
+                say "    SPEC=3 concentrates the windows there; SPEC=4 spread to T=4, where R=2's edge is smaller. Before"
+                say "    R=2 the same measurement had SPEC=4 ahead (71.6-72.1 vs the default 3's 66-73). Set SPEC to compare.)"
+            fi
             say "[i] q4_lite shape: the gfx906 attention switches are off unless you set them (they are tuned for Flash-Next)"
         fi
     fi

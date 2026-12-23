@@ -317,6 +317,23 @@ cmd_serve() {
                 say "    SPEC=3 concentrates the windows there; SPEC=4 spread to T=4, where R=2's edge is smaller. Before"
                 say "    R=2 the same measurement had SPEC=4 ahead (71.6-72.1 vs the default 3's 66-73). Set SPEC to compare.)"
             fi
+            if [ -z "${PIPELINE_WINDOWS_2:-}" ]; then
+                if [ -d "${MTP_DIR:-/data/mtp/rt}" ] && [ -n "$(ls -A "${MTP_DIR:-/data/mtp/rt}" 2>/dev/null)" ]; then
+                    PIPELINE_WINDOWS_2=1
+                    export PIPELINE_WINDOWS_2
+                    say "[i] q4_lite shape: --pipeline-windows 2 ON (MTP draft layer found). Measured 2026-12-22 on 2x MI50,"
+                    say "    alternating 5x512-token probe medians: 97.8 vs 77.7 tok/s (+25%). It overlaps the two layer-split"
+                    say "    stages - while the last card verifies window N, the first starts window N+1 - filling the ~50% GPU"
+                    say "    idle the sequential stages leave. The engine documents this path's output as the serial loop's"
+                    say "    'up to CPU rounding': the speculative reordering flips near-tied argmax tokens, so text diverges"
+                    say "    from the bitwise baseline at ~word 11 and cascades (still coherent; same weights and quant, only"
+                    say "    the float summation order differs). PIPELINE_WINDOWS_2=0 restores the bitwise baseline."
+                else
+                    say "[i] q4_lite shape: no MTP draft layer in ${MTP_DIR:-/data/mtp/rt}, so the +25% --pipeline-windows 2"
+                    say "    stays off (it needs the drafter). 'docker compose run --rm strata mtp' prepares it; the bitwise"
+                    say "    baseline runs without it."
+                fi
+            fi
             say "[i] q4_lite shape: the gfx906 attention switches are off unless you set them (they are tuned for Flash-Next)"
         fi
     fi

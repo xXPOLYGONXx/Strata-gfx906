@@ -1,0 +1,21 @@
+# backend: both (the q4_lite geometry exposes this upstream guard mismatch)
+# 0012 - keep the CUDA-only Q4 QSA gate quantization out of gfx906 builds.
+#
+# v0.2.44's q4_lite geometry defines STRATA_Q4_OPT.  The call in Verifier::record_window was guarded by
+# STRATA_Q4_OPT and the CUDA/HIP language macros, but not by STRATA_HIP_GFX906, while the declaration and
+# definition of ad102_qsa_gate_quantize are excluded from HIP.  A q4_lite link therefore stopped on an
+# undefined symbol.  gfx906 takes the existing native_qsa_gate_apply/qsa_gate_apply_f32 fallback instead;
+# CUDA and the other backends are unchanged.
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 100fc56f0..fd3fbf04c 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -4542,7 +4542,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 bool gate_quantized = false;
+                 if (!qsa_gated_q8_done && !qsa_fused_gq) {
+                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                     // QIL can produce a second layout; LoRA consumers still need the FP32 buffer.
+                     static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
+                     if (!explicit_qil && native_qsa_enabled()

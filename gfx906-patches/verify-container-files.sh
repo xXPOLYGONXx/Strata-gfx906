@@ -114,14 +114,20 @@ case "$cmake_call" in
 esac
 grep -q -- '-DSTRATA_BUILD_TESTS=OFF' "$HERE/Dockerfile" && ok "builds without the test suite" || bad "STRATA_BUILD_TESTS is not OFF"
 grep -q -- '--target strata strata-dsv41 strata-inkling strata-device' "$HERE/Dockerfile" \
-    && ok "builds all three engines and the device probe" || bad "the build step does not name strata strata-dsv41 strata-inkling strata-device"
-for b in /build/strata /build/strata-dsv41 /build/src/inkling2/strata-inkling /build-q4/strata /build/strata-device; do
+    && ok "builds the main engine targets and the device probe" || bad "the build step does not name strata strata-dsv41 strata-inkling strata-device"
+for b in /build/strata /build/strata-dsv41 /build/src/inkling2/strata-inkling /build-q4/strata /build-nc/strata-nemochonk-pr /build/strata-device; do
     grep -q "test -x $b" "$HERE/Dockerfile" && ok "checks that $b exists" || bad "$b is not checked after the build"
 done
 grep -q '/build/strata-inkling /opt/strata/engine/strata-inkling' "$HERE/Dockerfile" \
     && ok "the Inkling engine reaches /opt/strata/engine" || bad "the Dockerfile does not copy strata-inkling into the runtime"
 grep -q '/build/strata-dsv41 /opt/strata/engine/strata-dsv41' "$HERE/Dockerfile" \
     && ok "copies strata-dsv41 into the runtime image" || bad "strata-dsv41 is not copied into the runtime image"
+grep -q -- '--target strata-nemochonk-pr' "$HERE/Dockerfile" \
+    && ok "builds the native NemoChonk HIP target (output strata-nemochonk-pr)" || bad "the native NemoChonk HIP target is not built"
+grep -q 'COPY --from=builder /src/strata/terminal/tools/' "$HERE/Dockerfile" \
+    && ok "runtime tools come from the patched builder tree" || bad "runtime tools would bypass source patches"
+grep -q '/build-nc/strata-nemochonk-pr /opt/strata/engine/strata-nemochonk-pr' "$HERE/Dockerfile" \
+    && ok "copies the native NemoChonk HIP engine into the runtime image" || bad "strata-nemochonk-pr is not copied into the runtime image"
 
 section "the files the Dockerfile takes from this folder"
 # Every gfx906-patches/<name> the Dockerfile mentions has to exist: a rename in this folder that misses a COPY line
@@ -237,7 +243,7 @@ for want in both; do
 done
 untagged=0
 for p in "$HERE"/patches/*.patch; do
-    head -1 "$p" | grep -q '^# backend: *\(both\|ds41\|qwen\|inkling\)' || { bad "$(basename "$p") has no '# backend: …' line"; untagged=1; }
+    head -1 "$p" | grep -q '^# backend: *\(both\|ds41\|qwen\|inkling\|nemochonk\)' || { bad "$(basename "$p") has no '# backend: …' line"; untagged=1; }
 done
 [ "$untagged" = "0" ] && ok "every patch says which backend it belongs to"
 grep -q '^# backend: qwen' "$HERE"/patches/optional/*.patch 2>/dev/null \
@@ -279,12 +285,12 @@ else
 fi
 
 section "the scripts and the compose file"
-for f in container-entrypoint.sh container-healthcheck.sh apply-source-patches.sh build-image.sh verify-container-files.sh gpu-performance-mode.sh bench-gfx906.sh bench-hbm.sh; do
+for f in container-entrypoint.sh container-healthcheck.sh apply-source-patches.sh build-image.sh verify-container-files.sh gpu-performance-mode.sh bench-gfx906.sh bench-hbm.sh bench-nemochonk.sh; do
     if sh -n "$HERE/$f" 2>"$TMP/sh.log"; then ok "$f parses"; else bad "$f does not parse"; cat "$TMP/sh.log"; fi
 done
 "$PY" -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$HERE/generate-run-config.py" && ok "generate-run-config.py parses" || bad "generate-run-config.py does not parse"
 if "$PY" -c "import yaml" 2>/dev/null; then
-    "$PY" - "$HERE/docker-compose.yml" <<'PY' && ok "docker-compose.yml is YAML and carries both engines' settings" || bad "docker-compose.yml is not right"
+    "$PY" - "$HERE/docker-compose.yml" <<'PY' && ok "docker-compose.yml is YAML and carries all engine families' settings" || bad "docker-compose.yml is not right"
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
 svc = d["services"]["strata"]
@@ -293,7 +299,7 @@ for need in ("build", "devices", "volumes", "environment"):
         print(f"  missing {need}")
         sys.exit(1)
 env = svc["environment"]
-for need in ("MODEL_GGUF", "PACK_DIR", "CONTEXT", "GPUS", "API_KEY", "FAMILY", "KV", "VISION", "DSPARK", "MTP_DIR"):
+for need in ("MODEL_GGUF", "PACK_DIR", "CONTEXT", "GPUS", "API_KEY", "FAMILY", "KV", "VISION", "DSPARK", "MTP_DIR", "CHUNK", "PROMOTE", "TOKENIZER_DIR"):
     if need not in env:
         print(f"  environment lacks {need}")
         sys.exit(1)
@@ -302,12 +308,15 @@ else
     skip "no pyyaml: the compose file is not parsed (the container has it)"
 fi
 
-section "the run config, both engines"
+section "the run config, all engine families"
 root="$TMP/cfg"
 mkdir -p "$root/app/engine" "$root/data/packs/default/tokenizer" "$root/data/packs/dsv41/tokenizer" "$root/app/data" \
-         "$root/models-ds" "$root/models-qw" "$root/models-q4" "$root/models-q4full" "$root/models-ink"
+         "$root/models-ds" "$root/models-qw" "$root/models-q4" "$root/models-q4full" "$root/models-ink" "$root/models-nc" \
+         "$root/data/tokenizer-nc"
 printf '#!/bin/sh\n' > "$root/app/engine/strata";            chmod +x "$root/app/engine/strata"
 printf '#!/bin/sh\n' > "$root/app/engine/strata-dsv41";      chmod +x "$root/app/engine/strata-dsv41"
+printf '#!/bin/sh\n' > "$root/app/engine/strata-nemochonk-pr"; chmod +x "$root/app/engine/strata-nemochonk-pr"
+printf '{}' > "$root/data/tokenizer-nc/vocab.json"
 printf 'x' > "$root/app/data/expert-profile.bin"
 printf 'x\n' > "$root/data/packs/default/index.txt"
 printf '{}' > "$root/data/packs/default/tokenizer/vocab.json"
@@ -346,8 +355,10 @@ make(root + '/models-q4full/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf', 'qwen4exp',
 # the Inkling family: arch inkling2_loop routes to strata-inkling, no pack
 make(root + '/models-ink/Inkling-2-Mini-UD-Q8_K_XL.gguf', 'inkling2_loop',
      (('inkling2_loop.block_count', 24), ('inkling2_loop.embedding_length', 2304)))
+# NemoChonk: native GGUF, with the exact Tekken pre-tokenizer name handled by patch 0013.
+make(root + '/models-nc/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf', 'nemochonk')
 PY
-base="STRATA_APP=$root/app STRATA_ENGINE=$root/app/engine/strata STRATA_ENGINE_DS41=$root/app/engine/strata-dsv41 STRATA_DATA_DIR=$root/data LOG_DIR=$root/data/logs"
+base="STRATA_APP=$root/app STRATA_ENGINE=$root/app/engine/strata STRATA_ENGINE_DS41=$root/app/engine/strata-dsv41 STRATA_ENGINE_NEMOCHONK=$root/app/engine/strata-nemochonk-pr STRATA_DATA_DIR=$root/data LOG_DIR=$root/data/logs"
 
 fam=$(env MODEL_DIR="$root/models-ds" $base "$PY" "$HERE/generate-run-config.py" --print-family 2>/dev/null || true)
 [ "$fam" = "ds41" ] && ok "a DeepSeek GGUF is detected as ds41" || bad "the DeepSeek GGUF was detected as '$fam'"
@@ -365,6 +376,10 @@ fam=$(env MODEL_DIR="$root/models-ink" $base "$PY" "$HERE/generate-run-config.py
 [ "$fam" = "inkling" ] && ok "an inkling2_loop GGUF is detected as inkling" || bad "the Inkling GGUF was detected as '$fam'"
 cfgpath=$(env MODEL_DIR="$root/models-ink" $base "$PY" "$HERE/generate-run-config.py" --print-config-path 2>/dev/null || true)
 case "$cfgpath" in */strata-inkling.json) ok "the Inkling config is its own file" ;; *) bad "the Inkling config path is '$cfgpath'" ;; esac
+fam=$(env MODEL_DIR="$root/models-nc" $base "$PY" "$HERE/generate-run-config.py" --print-family 2>/dev/null || true)
+[ "$fam" = "nemochonk" ] && ok "a nemochonk GGUF is detected as nemochonk" || bad "the NemoChonk GGUF was detected as '$fam'"
+cfgpath=$(env MODEL_DIR="$root/models-nc" $base "$PY" "$HERE/generate-run-config.py" --print-config-path 2>/dev/null || true)
+case "$cfgpath" in */strata-nemochonk.json) ok "the NemoChonk config is its own file" ;; *) bad "the NemoChonk config path is '$cfgpath'" ;; esac
 grep -q 'q4_lite' "$HERE/container-entrypoint.sh" && grep -q 'KV=fp16' "$HERE/container-entrypoint.sh" \
     && ok "the entrypoint gives q4_lite KV=fp16 and leaves the Flash-Next defaults alone" \
     || bad "the entrypoint has no q4_lite defaults"
@@ -417,6 +432,29 @@ else
     bad "generate-run-config.py fails for the Qwen model"; tail -6 "$TMP/qwen.log"
 fi
 
+if env MODEL_DIR="$root/models-nc" TOKENIZER_DIR="$root/data/tokenizer-nc" GPUS=0,1 CONTEXT=400000 $base \
+        "$PY" "$HERE/generate-run-config.py" --out "$root/nemochonk.json" >"$TMP/nemochonk.log" 2>&1; then
+    ok "generate-run-config.py writes the native NemoChonk config"
+    "$PY" - "$root/nemochonk.json" "$root/app/engine/strata-nemochonk-pr" <<'PY' && ok "NemoChonk uses native GGUF, auto profile and safe static promotion" || FAILS=$((FAILS + 1))
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+problems = []
+if cfg.get("exe") != sys.argv[2] or cfg.get("arch") != "nemochonk":
+    problems.append("wrong executable or architecture")
+args = cfg["args"]
+for flag, value in (("--model", None), ("--ctx", "400000"), ("--chunk", "1024"),
+                    ("--promote", "0"), ("--expert-profile", "auto"), ("--gpu-ids", "0,1")):
+    if flag not in args or (value is not None and args[args.index(flag) + 1] != value):
+        problems.append(f"args lack {flag} {value or ''}".rstrip())
+if cfg.get("parallel") != 1 or cfg.get("gpu") != [0, 1]:
+    problems.append("NemoChonk must be sequential and retain its GPU list")
+for p in problems: print("  " + p)
+sys.exit(1 if problems else 0)
+PY
+else
+    bad "generate-run-config.py fails for the NemoChonk model"; tail -8 "$TMP/nemochonk.log"
+fi
+
 # a pack that is not there is a message that names the command, not a traceback
 if env MODEL_DIR="$root/models-ds" PACK_DIR="$TMP/missing-pack" $base "$PY" "$HERE/generate-run-config.py" --print >"$TMP/nopack.log" 2>&1; then
     bad "generate-run-config.py accepts a missing pack"
@@ -426,10 +464,12 @@ else
 fi
 
 section "the entrypoint's commands"
-for c in serve pack mtp info config device engine ds41 health shell; do
+for c in serve pack mtp info config device engine ds41 inkling nemochonk health shell; do
     grep -q "^    $c|" "$HERE/container-entrypoint.sh" || grep -q "^    $c)" "$HERE/container-entrypoint.sh" \
         && ok "handles '$c'" || bad "does not handle '$c'"
 done
+grep -q -- '--info --model' "$HERE/container-entrypoint.sh" && ok "NemoChonk info uses --info --model PATH" \
+    || bad "the NemoChonk info command has the wrong argument form"
 grep -q 'exec "$PY" -m "$SERVER"' "$HERE/container-entrypoint.sh" && ok "starts the server itself (no strata launch)" \
     || bad "the entrypoint does not start serve.server"
 grep -q 'tools/dsv41/pack_gguf.py' "$HERE/container-entrypoint.sh" && grep -q 'tools/iq_pack.py' "$HERE/container-entrypoint.sh" \

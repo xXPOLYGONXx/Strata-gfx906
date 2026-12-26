@@ -1,9 +1,11 @@
-# Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - one container, one model, both engines.
+# Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - one container, one model, all engine families.
 #
-# The image is built from this repository (gfx906-patches/Dockerfile) and carries Strata's two engines:
+# The image is built from this repository (gfx906-patches/Dockerfile) and carries Strata's engine families:
 #
-#   strata        the Qwen path        - a Qwen GGUF, packed by tools/iq_pack.py
-#   strata-dsv41  the DeepSeek path    - a DeepSeek-V4.1 GGUF, packed by tools/dsv41/pack_gguf.py
+#   strata              the Qwen path        - a Qwen GGUF, packed by tools/iq_pack.py
+#   strata-dsv41        the DeepSeek path    - a DeepSeek-V4.1 GGUF, packed by tools/dsv41/pack_gguf.py
+#   strata-inkling      the Inkling path     - a native GGUF, no pack
+#   strata-nemochonk-pr the NemoChonk path   - a native GGUF, no pack
 #
 # Which one runs is decided per model, not per container: generate-run-config.py reads the GGUF's `general.architecture` and writes
 # the run config for the engine that model needs.  The settings below are shared; the ones that only one engine reads
@@ -64,7 +66,7 @@ services:
         STRATA_PORTABLE: ${STRATA_PORTABLE:-ON}
         STRATA_BUILD_JOBS: ${STRATA_BUILD_JOBS:-}
         STRATA_CMAKE_ARGS: ${STRATA_CMAKE_ARGS:-}
-    image: ${STRATA_IMAGE:-strata-gfx906:0.2.34}
+    image: ${STRATA_IMAGE:-strata-gfx906:0.2.44}
     container_name: ${STRATA_CONTAINER_NAME:-strata-gfx906}
     # on-failure:3, not unless-stopped: a crash (the engine killed by the OOM killer, say) gets three restarts, and a
     # CONFIGURATION error (no model, several models, a model the pack does not match) stops after three instead of
@@ -143,14 +145,15 @@ services:
       MODEL_DIR: ${MODEL_DIR:-/models}
       # the model name clients see; empty: taken from the shard's file name
       MODEL_NAME: ${MODEL_NAME:-}
-      # which engine the model needs: auto reads the GGUF's architecture; qwen / ds41 force one
+      # which engine the model needs: auto reads the GGUF's architecture; qwen / ds41 / inkling / nemochonk force one
       FAMILY: ${FAMILY:-auto}
       # where the packs, the MTP runtime and the logs live inside the container (all under /data).  Empty: the pack
       # folder the model's engine uses (default: /data/packs/default, ds41: /data/packs/dsv41).
       PACK_DIR: ${PACK_DIR:-}
       MTP_DIR: ${MTP_DIR:-/data/mtp/rt}
       # empty: the profile the repository ships (data/expert-profile.bin, or -coder.bin for a Coder model)   (Qwen)
-      EXPERT_PROFILE: ${EXPERT_PROFILE:-}
+      EXPERT_PROFILE: ${EXPERT_PROFILE:-}       # (Qwen profile; NemoChonk: empty means auto/model-dir nemochonk.eprof)
+      TOKENIZER_DIR: ${TOKENIZER_DIR:-}         # (native GGUF families; empty uses /data/tokenizer/<family>)
       # extra arguments for the packer: PACK_ARGS (DeepSeek, e.g. "--engram /models/Engram"), and the drafter and the
       # vision tower when they are not beside the model folder
       PACK_ARGS: ${PACK_ARGS:-}
@@ -158,11 +161,14 @@ services:
       MMPROJ: ${MMPROJ:-}
 
       # ---- the engines (strata/docs/AMD_HIP.md, gfx906) -------------------------------------------------------------
-      # context: 32768 for a Qwen model, 8192 for DeepSeek (which is what its engine was checked at)
+      # context: 32768 for Qwen/NemoChonk, 8192 for DeepSeek/Inkling (the values checked here)
       CONTEXT: ${CONTEXT:-}
-      KV: ${KV:-int8}                          # (Qwen)
+      # Empty lets each engine choose: Qwen int8, NemoChonk bf16, q4_lite fp16.
+      KV: ${KV:-}                              # (Qwen/NemoChonk; q4_lite is set by the entrypoint)
       KV_RESIDENT: ${KV_RESIDENT:-}            # (Qwen)
       PREFILL: ${PREFILL:-512}                 # (Qwen)  the DeepSeek engine takes PREFILL_CHUNK instead
+      CHUNK: ${CHUNK:-1024}                    # (NemoChonk prompt chunk; PREFILL is the Qwen knob)
+      PROMOTE: ${PROMOTE:-0}                   # (NemoChonk: 0 static/safe, 3 dynamic/LRU opt-in)
       SPEC: ${SPEC:-3}                         # (Qwen, needs MTP_DIR)
       SPEC_MIN_P: ${SPEC_MIN_P:-0.5}           # (Qwen)
       EXPERT_CACHE: ${EXPERT_CACHE:-auto}      # (Qwen)
@@ -177,7 +183,7 @@ services:
       CPU_THREADS: ${CPU_THREADS:-}            # (DeepSeek)
       MMAP_EXPERTS: ${MMAP_EXPERTS:-}          # (DeepSeek on/off/auto; a flag on the Qwen engine)
       VRAM_RESERVE_MIB: ${VRAM_RESERVE_MIB:-1024}   # (Qwen --vram-reserve-mib, DeepSeek --reserve-mib)
-      # Empty: every visible card (the server skips an integrated Radeon while a card of its own can run).
+      # Empty: every visible card for the main engines; NemoChonk uses its native GPU-0 default.
       # "0" pins one card; "0,1" uses two (the Qwen engine splits the layers, the DeepSeek engine balances itself).
       # Cards on links of different widths are worth choosing deliberately: the narrowest link caps the whole set, and
       # adding cards then stops scaling.  On bare metal /sys/class/drm/card*/device/current_link_width says which are

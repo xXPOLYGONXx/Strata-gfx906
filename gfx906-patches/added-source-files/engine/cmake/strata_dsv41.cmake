@@ -67,7 +67,7 @@ macro(strata_dsv41_engine)
   endif()
   target_include_directories(strata_dsv41_kernels PUBLIC
                              ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  target_link_libraries(strata_dsv41_kernels PUBLIC ${_strata_gpu_runtime_target} ggml-base)
+  target_link_libraries(strata_dsv41_kernels PUBLIC ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} ggml-base)
 
   # ---- the engine ----
   add_executable(strata-dsv41

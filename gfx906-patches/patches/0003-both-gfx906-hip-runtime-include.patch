@@ -20,7 +20,7 @@
 #
 # --- the patch -----------------------------------------------------------------------------------------------
 diff --git a/engine/cmake/backends/hip.cmake b/engine/cmake/backends/hip.cmake
-index d3c0ca0fd..f84055b32 100644
+index 5d89e606a..637234d32 100644
 --- a/engine/cmake/backends/hip.cmake
 +++ b/engine/cmake/backends/hip.cmake
 @@ -19,6 +19,10 @@ macro(strata_hip_gfx906_toolchain)

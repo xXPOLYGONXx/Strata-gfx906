@@ -2,8 +2,8 @@
 
 The image in `gfx906-patches` is built from a clean copy of the Strata tree, the repository's `strata/` submodule.
 Nothing in that tree is edited by hand, so an image can always be rebuilt against whatever release the submodule pins.
-Six patches carry this port onto 0.2.34 (engine 0.1.84); three of them came out of a real build, one gfx906 failure at a
-time. A fifth, measured decode default sits in `optional/` and is deliberately NOT applied (see below).
+Ten patches carry this port onto 0.2.44 (engine 0.1.96); the gfx906 fixes came out of real builds, one failure at a
+time. A measured decode default sits in `optional/` and is deliberately NOT applied (see below).
 Any change this container needs — or any local experiment someone wants to try — lives here as a patch file, and a new
 file lives in `added-source-files/`.
 
@@ -24,14 +24,19 @@ patches/optional/**              ignored
 | Patch | Backend | What it does |
 | --- | --- | --- |
 | `0001-both-gfx906-compat-missing-mappings.patch` | both | the `cuda*`→HIP mappings the compat layer is missing: the 4-bit expert fill's error codes, an occupancy query, function and pointer attributes, a graph flag, `cudaMemset2DAsync` (session.cpp) and the P2P pair of the multi-card probe. **Required**: without it the engine targets stop on an unmapped name. Refreshed for 0.2.29 - each name was a real build failure, in the order the build stopped. |
-| `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on, as upstream's own dsv41 block did. |
+| `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on, as upstream's own dsv41 block did. On gfx906 the upstream native dsv41 targets are excluded, while other backends retain them; `apply-source-patches.sh` installs the vendored engine as a complete overlay so upstream-only files cannot leak into it. |
 | `0003-both-gfx906-hip-runtime-include.patch` | both | `-include cuda_runtime.h` for every HIP translation unit, which is what nvcc does for CUDA. Without it `engine/src/kernels/cuda/qsa.cu` stops in `kv_fp8.hpp` (`unknown type name '__forceinline__'`, then a `uint8_t` cascade): those headers are included before the .cu file's own runtime include. |
-| `0004-both-gfx906-hybrid-group-fallbacks.patch` | both | refreshed for 0.2.34 (upstream guards most sites itself and the two group entry points now have HIP kernels; what remains is the two deferred-GDN call sites). A gfx906 build takes the wave32 HIP fallbacks of the batched verify window instead of the NVIDIA-only group entry points (`kv_append_q8_groups`, `native_qsa_indexer_append_groups`, `gdn_step_norm_groups_deferred`, `gdn_deferred_flush` are defined under `#if !defined(__HIPCC__)` while their callers were not): the calls compiled and the link stopped on undefined symbols. Compile-only decision - wave64 correctness of those four is unmeasured. |
 | `0005-both-gfx906-fuse-wait-default.patch` | both | **NOT APPLIED** (lives in `optional/` as `0005-NOT-APPLIED-...`). gfx906 defaults `STRATA_FUSE_WAIT=1`: the verify window's plan-flag and CPU-rows-flag waits fold into the copy kernels after them (143-amdk), two fewer dependent graph nodes per doorbell layer; upstream defaults this on gfx12 only, and a gfx906 build compiles the CUDA branch of `fuse_wait_on()`, default off. Byte-identical output proven (residual taps), but the decode delta could not be reproduced: a first serve run measured +3-6% (32.7/34.7/35.6 vs 31.9/33.8 tok/s), and a FUSE_WAIT-alone run landed inside the baseline's own run-to-run spread (31.1/31.9/34.1), with the per-window stage sum worse (30.5 vs 23.1 ms). Cross-run tok/s on this engine is confounded by draft acceptance (the adaptive tier's placement changes accepted drafts, hence the window count), so no default change is justified by measurement. Numbers and method: `../bench-results/2026-12-09-gfx906-roundtrip/README.md`. |
-| `0007-both-gfx906-lend-ring-reserve.patch` | both | refreshed for 0.2.34 (the two sizing loops gained `STRATA_HAVE_Q4S` branches; the rule is added to both). A split whose stage caches would hold **every** profiled pair leaves `--prefill`'s lend ring nothing to borrow; the prompt path then allocates its own buffers, and on this host that start hangs (reproduced 4x on 2 cards, 5x on 4 cards: engine at ~1 core, every GPU idle, 10+ minutes with no progress). Keeps `Prefill::ring_slots_for(chunk) + 8` slots back, on CUDA0's cache and on each stage's; a cache with room, a run without `--prefill`, and a single card are unchanged. With it, the 2-card Qwen4 start reached READY in ~3 min (5120 → 4728 slots per stage). Observation on one host, not a controlled A/B. |
-| `0006-both-gfx906-q8-row-blocked-experts.patch` | both | refreshed for 0.2.34 (anchors moved; `Fmt<8>`/`S27<8>` unchanged upstream). **Q8_0 on the row-blocked grouped kernels** (`s27_gu_kernel` / `S27<8>`, the `STRATA_EXPERT_V2K` path), default in a gfx906 build, with this card's shapes (`RD=2`, `RG=4`) and `STRATA_TSUM` sums. The v2k condition listed only Q4_K / Q5_K gate/up, so a Q8_0 layer ran `native_gu_kernel` — the file's own words: *"one entry at a time, the weight words re-read per column"*. Measured (4x MI60, `native_expert_bench`, real Q8_0 rows, whole call): T=1 92.3 → 87.5 µs, T=4 242.6 → **100.0 µs (2.43x)**, T=8 471.7 → **180.6 µs (2.61x)**; `0 differing` at every width. `STRATA_EXPERT_V2K=0` restores the old kernels; `STRATA_V2K_RG/_RD` and `STRATA_TSUM` keep the tuning knobs. |
-| `0010-both-gfx906-mi50-perf-graft.patch` | both | **the MI50 performance graft** (rpcribari/Strata [platinum-r101](https://github.com/rpcribari/Strata/releases/tag/platinum-r101) / Niko1221/Strata [PR #5361](https://github.com/Niko1221/Strata/pull/5361), the `rp-graft-0214` line), ported onto 0.2.34 and **extended with the Q8_0 experts on the repacked GEMM** (`rp::supported()` + `gather_group_q8_0_kernel` in `added-source-files/engine/src/prefill/rp_moe.cu`; `prefill.cpp` passes the down type). The image builds `-DSTRATA_MMQ=ON`: `strata_cuda_mmq()` compiles llama.cpp's MMQ prompt kernels from the tree's re-vendored ggml-cuda subset (MIT, in `added-source-files/`, whose `vendors/hip.h` carries the macro guard) with the rp repacked GEMM beside them; the prompt path's defaults (`STRATA_PF_RP`, `STRATA_DENSE_MMQ`, `STRATA_MMQ_KQ`, `STRATA_DENSE_RP`, `STRATA_HIP_PROMPT_F16`, each `=0` turns that part off) are set by the engine on a gfx906 build. The graft's decode-side hunks are deliberately NOT here (no measured gain on this host). Measured on 4x MI50, Qwen3.8-Flash-Next Q8_0, against plain v0.2.34, bitwise-checked (`STRATA_PF_RP_CHECK=1`, 2000 products, 0 differ): **968.6 → 1184.7 tok/s prefill-8K** (+22.3%; ~1.9K: 524.7 → 638.2, +21.6%; decode unchanged) - `../bench-results/2026-12-21-gfx906-q8rp-0234/`. The `q4_lite` engine build stays without MMQ: the graft's expert routing carries the Flash-Next geometry's shapes. |
+| `0007-both-gfx906-lend-ring-reserve.patch` | both | refreshed for 0.2.44 (the two sizing loops gained `STRATA_HAVE_Q4S` branches; the rule is added to both). A split whose stage caches would hold **every** profiled pair leaves `--prefill`'s lend ring nothing to borrow; the prompt path then allocates its own buffers, and on this host that start hangs (reproduced 4x on 2 cards, 5x on 4 cards: engine at ~1 core, every GPU idle, 10+ minutes with no progress). Keeps `Prefill::ring_slots_for(chunk) + 8` slots back, on CUDA0's cache and on each stage's; a cache with room, a run without `--prefill`, and a single card are unchanged. With it, the 2-card Qwen4 start reached READY in ~3 min (5120 → 4728 slots per stage). Observation on one host, not a controlled A/B. |
+| `0006-both-gfx906-q8-row-blocked-experts.patch` | both | refreshed for 0.2.44 (anchors moved; `Fmt<8>`/`S27<8>` unchanged upstream). **Q8_0 on the row-blocked grouped kernels** (`s27_gu_kernel` / `S27<8>`, the `STRATA_EXPERT_V2K` path), default in a gfx906 build, with this card's shapes (`RD=2`, `RG=4`) and `STRATA_TSUM` sums. The v2k condition listed only Q4_K / Q5_K gate/up, so a Q8_0 layer ran `native_gu_kernel` — the file's own words: *"one entry at a time, the weight words re-read per column"*. Measured (4x MI60, `native_expert_bench`, real Q8_0 rows, whole call): T=1 92.3 → 87.5 µs, T=4 242.6 → **100.0 µs (2.43x)**, T=8 471.7 → **180.6 µs (2.61x)**; `0 differing` at every width. `STRATA_EXPERT_V2K=0` restores the old kernels; `STRATA_V2K_RG/_RD` and `STRATA_TSUM` keep the tuning knobs. |
+| `0010-both-gfx906-mi50-perf-graft.patch` | both | **the MI50 performance graft** (rpcribari/Strata [platinum-r101](https://github.com/rpcribari/Strata/releases/tag/platinum-r101) / Niko1221/Strata [PR #5361](https://github.com/Niko1221/Strata/pull/5361), the `rp-graft-0214` line), originally ported onto 0.2.34, refreshed for 0.2.44, and **extended with the Q8_0 experts on the repacked GEMM** (`rp::supported()` + `gather_group_q8_0_kernel` in `added-source-files/engine/src/prefill/rp_moe.cu`; `prefill.cpp` passes the down type). The image builds `-DSTRATA_MMQ=ON`: `strata_cuda_mmq()` compiles llama.cpp's MMQ prompt kernels from the tree's re-vendored ggml-cuda subset (MIT, in `added-source-files/`, whose `vendors/hip.h` carries the macro guard) with the rp repacked GEMM beside them; the prompt path's defaults (`STRATA_PF_RP`, `STRATA_DENSE_MMQ`, `STRATA_MMQ_KQ`, `STRATA_DENSE_RP`, `STRATA_HIP_PROMPT_F16`, each `=0` turns that part off) are set by the engine on a gfx906 build. The graft's decode-side hunks are deliberately NOT here (no measured gain on this host). Measured on 4x MI50, Qwen3.8-Flash-Next Q8_0, against plain v0.2.34, bitwise-checked (`STRATA_PF_RP_CHECK=1`, 2000 products, 0 differ): **968.6 → 1184.7 tok/s prefill-8K** (+22.3%; ~1.9K: 524.7 → 638.2, +21.6%; decode unchanged) - `../bench-results/2026-12-21-gfx906-q8rp-0234/`. The `q4_lite` engine build stays without MMQ: the graft's expert routing carries the Flash-Next geometry's shapes. |
+| `0012-both-gfx906-q4-opt-gate-guard.patch` | both | keeps the CUDA-only Q4 QSA gate quantization out of gfx906 q4_lite links. Upstream v0.2.44 guards the call with `STRATA_Q4_OPT` and the language macros but not `STRATA_HIP_GFX906`, while the declaration and definition are excluded from HIP; gfx906 uses the existing native fallback instead. |
+| `0013-nemochonk-gguf-tokenizer.patch` | nemochonk | accepts the community NemoChonk GGUF's exact `tokenizer.ggml.pre=tekken-num3` name as the already implemented Tekken v15/NemoChonk rule and ships that rule when extracting the serve tokenizer. This enables native GGUF serving without changing token ids or guessing at other `tekken-*` variants. |
 | `0011-gfx906-wave-rows2.patch` | both | **2 rows per wave in the gfx906 dense Q8_0 MMVQ kernel** (`native_mmvq_wave_kernel`, `STRATA_WAVE_ROWS2`, default on). The wave64 kernel ran one output row per wave; two rows per wave shares each column's x-block loads across rows (they CSE) and halves the block count. Measured on qwen4-35B-A3B's decode shapes (16 weight copies, Q8_0, % of the 772 GB/s peak): ssm_out/QSA-out 4096->2048 **25 -> 46-64% at every T** (the 45us cliffs are gone); qkv/QSA-q 2048->8192, gate 2048->4096, head **+17-24 pts at T>=3**; shared-down 512->2048 at T=2-3 **3 -> 21-23%**. Small-n_out shapes (k/v, HC, router) and T=2 of the 2048->8192/4096 family lose, so the gate is shape- and T-scoped; `STRATA_WAVE_ROWS2=0` restores R=1. Bitwise identical to R=1 (per-row kbx order, lane mapping and butterfly unchanged; only block->row assignment moves) - verified: identical greedy outputs, 3 prompts x 128 tokens. Production A/B (qwen4 Q8, 2x MI50, 5x512-token medians, alternating instances): **72.8 -> 78.1 tok/s median, +7.3%, 3/3 rounds on>off** (even the worst on-round 74.8 beats the best off-round 73.0). `../bench-results/2026-12-22-dense-mmvq-bench/`. |
+
+**Dropped at the v0.2.44 bump:** `0004-both-gfx906-hybrid-group-fallbacks.patch` and
+`0008-both-gfx906-gemm-bf16-out-lt-guard.patch` are no longer needed: upstream now guards the deferred-GDN call sites
+and the BF16-out call itself. They were removed rather than left as failing patches.
 
 The gfx906 backend itself is part of the upstream tree (`strata/engine/CMakeLists.txt` builds the CUDA targets through
 `strata/engine/include/strata/platform/hip_compat/` when `-DSTRATA_HIP_GFX906=ON`, and `strata/docs/AMD_HIP.md`
@@ -61,13 +66,15 @@ files and what each change is.
 
 ## Which backend a patch belongs to
 
-The image carries two engines — `strata` (Qwen) and `strata-dsv41` (DeepSeek-V4.1-Flash) — so every patch says which one
-it is for, in its own first line and in its file name:
+The image carries the main Qwen/DeepSeek engines plus native Inkling and NemoChonk engines, so every patch says which
+family it is for, in its own first line and in its file name:
 
 ```
 # backend: both      both engines
 # backend: ds41      the DeepSeek engine only
 # backend: qwen      the Qwen engine only
+# backend: inkling   the Inkling engine only
+# backend: nemochonk the NemoChonk engine only
 ```
 
 The build prints the tag it found while applying each one (`[patches] [both] 0001-…: applied`).
@@ -118,8 +125,8 @@ The tree is the `strata/` submodule, so a new Strata is a new commit for it and 
 ### What is pinned, and how to see it
 
 ```sh
-git submodule status              # " eb6613fa6… strata (v0.2.34)" - the pointer and the tag it lands on
-git -C strata describe --tags     # v0.2.34
+git submodule status              # "+464a7bde8… strata (v0.2.44)" - the pointer and the tag it lands on
+git -C strata describe --tags     # v0.2.44
 git -C strata status --porcelain  # nothing: the tree IS that tag, not a modified copy of it
 ```
 
@@ -130,11 +137,11 @@ change on a bump.
 
 ```sh
 git -C strata fetch --tags
-git -C strata checkout v0.2.30                  # the tag you want; a detached HEAD is expected here
-git -C strata diff --stat v0.2.34..v0.2.35 | tail -3     # what upstream actually changed
+git -C strata checkout v0.2.44                  # the tag you want; a detached HEAD is expected here
+git -C strata diff --stat v0.2.43..v0.2.44 | tail -3     # what upstream actually changed
 gfx906-patches/verify-container-files.sh                  # does the patch set still apply?
 git add strata
-git commit -m "[gfx906] strata v0.2.30"
+git commit -m "[gfx906] strata v0.2.44"
 ```
 
 `git -C strata` runs the submodule's git, so none of this needs a `cd`, and pinning to a tag rather than a branch is
@@ -148,9 +155,9 @@ the image labels claiming the old release:
 
 | Where | What |
 | --- | --- |
-| `build-image.sh` | `TAG=${TAG:-0.2.34}`, the image tag a plain build produces |
-| `docker-compose.yml` | `image: ${STRATA_IMAGE:-strata-gfx906:0.2.34}` |
-| `Dockerfile` | `ARG STRATA_VERSION=0.1.84`, the image label - the tree's own `project()` version |
+| `build-image.sh` | `TAG=${TAG:-0.2.44}`, the image tag a plain build produces |
+| `docker-compose.yml` | `image: ${STRATA_IMAGE:-strata-gfx906:0.2.44}` |
+| `Dockerfile` | `ARG STRATA_VERSION=0.1.96`, the image label - the tree's own `project()` version |
 | `README.md`, `REFERENCE.md` | the release and engine numbers in the text, and the evidence under "What this build is verified to do", which is a measurement of one specific build |
 
 ### When a patch no longer applies

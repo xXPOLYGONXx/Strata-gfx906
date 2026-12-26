@@ -1,5 +1,9 @@
 # HANDOFF — gfx906 performance work (branch `gfx906-fused-routed-experts`)
 
+> Historical handoff. The current branch is `gfx906/strata-v0.2.44-nemochonk`, with the submodule at v0.2.44. The
+> measurements and branch-specific instructions below were written for the earlier 0.2.29/0.2.34 work; use the current
+> README and `bench-results/2026-12-26-gfx906-v0.2.44-nemochonk/` for the latest verification.
+
 Written 2026-12-09 at commit `0037446`. Read this whole file before touching anything.
 
 **Use pi's `todo` tool to track this work.** Create the tasks in §8 with `todo` (`action: "create"`, `tasks: [...]`),
@@ -34,10 +38,10 @@ already names the likely cause and the fix.
 
 ## 2. Repo conventions that bind this work
 
-The upstream tree is a **git submodule** at `strata/`, pinned to tag `v0.2.29` (engine `0.1.77`). **Never edit a file
-inside `strata/`.** Everything this fork changes lives in `gfx906-patches/`:
+The upstream tree is a **git submodule** at `strata/`, currently pinned to tag `v0.2.44` (engine `0.1.96`; the earlier
+handoff measurements used v0.2.29 / 0.1.77). **Never edit a file inside `strata/`.** Everything this fork changes lives in `gfx906-patches/`:
 
-- a change to an upstream file → `gfx906-patches/patches/NNNN-<backend>-<name>.patch`, first line `# backend: both|ds41|qwen`
+- a change to an upstream file → `gfx906-patches/patches/NNNN-<backend>-<name>.patch`, first line `# backend: both|ds41|qwen|inkling|nemochonk`
 - a new file → `gfx906-patches/added-source-files/<the tree's own path>`, e.g. `added-source-files/engine/src/...`
   (the tree's top level is `app/ engine/ terminal/ docs/ tools/` since 0.2.16)
 - `gfx906-patches/apply-source-patches.sh` installs both into a copy of the tree before CMake.

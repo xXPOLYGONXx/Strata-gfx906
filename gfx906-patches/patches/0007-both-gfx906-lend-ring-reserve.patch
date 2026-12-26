@@ -19,14 +19,15 @@
 # configuration change itself is deterministic: 5120 -> 4728 slots per stage on the run above, i.e. 392 slots
 # spare for a 1024-token chunk's ring.
 #
+
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 28d8b9e09..3ad31ba5a 100644
+index 27613bf12..0fc56d0fc 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
-@@ -11449,16 +11449,23 @@ int main(int argc, char** argv) {
-                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+@@ -12540,16 +12540,23 @@ int main(int argc, char** argv) {
          size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
-         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
+         // #8724: with auto the room is the device's free figure again, the GTT pool on an integrated GPU: keep the UMA sizing's bytes there
+         const uint64_t cap = strata::core::native_cache_cap_bytes(auto_cache, budget, (uint64_t) free_room, uma_cache_cap_b);
 +        // gfx906, the same rule as the stages below: a cache that holds every profiled pair leaves the prompt path
 +        // nothing to borrow, and the path's own buffers hang this host's start ("too few cache slots to borrow").
 +        // Keep the ring's slots back when this cache would otherwise be exactly full; a cache with room is unchanged.
@@ -47,7 +48,7 @@ index 28d8b9e09..3ad31ba5a 100644
              used += b;
              sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
  #endif
-@@ -12159,18 +12166,29 @@ int main(int argc, char** argv) {
+@@ -13585,18 +13592,29 @@ int main(int argc, char** argv) {
          }
          std::vector<int64_t> sized;
          int64_t used = 0;

@@ -11,6 +11,7 @@
 #   a Qwen4-35B-A3B GGUF     -> strata-q4lite   (the same sources at -DSTRATA_GEOMETRY=q4_lite; packed like a Qwen set)
 #   a DeepSeek-V4.1 GGUF     -> strata-dsv41    (packed by tools/dsv41/pack_gguf.py, drafter in the pack)
 #   an Inkling-2-Mini GGUF   -> strata-inkling  (reads the GGUF natively: no pack, no draft layer by default)
+#   a NemoChonk GGUF         -> strata-nemochonk-pr (native GGUF; static expert placement by default)
 # generate-run-config.py reads the GGUF's `general.architecture` and writes the run config for the engine that model needs; `pack`
 # runs the matching packer.  Nothing has to be chosen by hand.
 #
@@ -37,6 +38,7 @@ APP=${STRATA_APP:-/opt/strata}
 ENGINE=${STRATA_ENGINE:-$APP/engine/strata}
 ENGINE_DS41=${STRATA_ENGINE_DS41:-$APP/engine/strata-dsv41}
 ENGINE_INKLING=${STRATA_ENGINE_INKLING:-$APP/engine/strata-inkling}
+ENGINE_NEMOCHONK=${STRATA_ENGINE_NEMOCHONK:-$APP/engine/strata-nemochonk-pr}
 ENGINE_Q4LITE=${STRATA_ENGINE_Q4LITE:-$APP/engine/strata-q4lite}
 PY=$APP/venv/bin/python3
 DATA=${STRATA_DATA_DIR:-/data}
@@ -59,7 +61,7 @@ on() { [ "${1:-0}" = "1" ] || [ "${1:-}" = "true" ] || [ "${1:-}" = "yes" ]; }
 
 usage() {
     cat <<'TXT'
-Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - container entrypoint.  Two engines, one model each.
+Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - container entrypoint.  Four engines, one model each.
 
   serve|run   (default) start the OpenAI/Anthropic-compatible server on $PORT (8080)
   prepare     pack (+ mtp for a Qwen model), the one-time steps before the first start
@@ -71,6 +73,7 @@ Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon VII) - container entrypoint.
   engine      the Qwen engine, e.g. engine --families or engine --help
   ds41        the DeepSeek engine, e.g. ds41 --help or ds41 --version
   inkling     the Inkling engine, e.g. inkling --version
+  nemochonk   the NemoChonk engine, e.g. nemochonk --version
   health      the container health check, from inside the running container (docker exec <name> /opt/strata/container-healthcheck.sh)
   shell       a shell in the container, with the engines on PATH
   help        this text
@@ -267,16 +270,17 @@ require_model() {
 }
 
 family() {
-    # "qwen", "ds41" or "inkling", from the model's own GGUF metadata (generate-run-config.py reads general.architecture)
+    # "qwen", "ds41", "inkling" or "nemochonk", from the model's own GGUF metadata
     require_model
     "$PY" "$APP/generate-run-config.py" --print-family
 }
 
 config_for_family() {
     case "$1" in
-        ds41)    echo "$CONFIG_DIR/strata-dsv41.json" ;;
-        inkling) echo "$CONFIG_DIR/strata-inkling.json" ;;
-        *)       echo "$CONFIG_DIR/strata.json" ;;
+        ds41)      echo "$CONFIG_DIR/strata-dsv41.json" ;;
+        inkling)   echo "$CONFIG_DIR/strata-inkling.json" ;;
+        nemochonk) echo "$CONFIG_DIR/strata-nemochonk.json" ;;
+        *)         echo "$CONFIG_DIR/strata.json" ;;
     esac
 }
 
@@ -335,6 +339,9 @@ cmd_serve() {
     elif [ "$fam" = "inkling" ]; then
         [ -x "$ENGINE_INKLING" ] || die "the engine $ENGINE_INKLING is missing from this image"
         SERVER=serve.server          # this image's own server: it routes an inkling2_loop config to the engine's flags
+    elif [ "$fam" = "nemochonk" ]; then
+        [ -x "$ENGINE_NEMOCHONK" ] || die "the engine $ENGINE_NEMOCHONK is missing from this image"
+        SERVER=serve.server          # upstream's native NemoChonk family, with its own token-id protocol
     else
         [ -x "$ENGINE" ] || die "the engine $ENGINE is missing from this image"
         # Qwen4-35B-A3B (q4_lite shape): generate-run-config.py names the geometry-compiled engine when the image has one
@@ -352,13 +359,18 @@ cmd_serve() {
         set -- "$@" --parallel "$PARALLEL"
     fi
     case "$fam" in
-        ds41)    ENGINE_NOW=$ENGINE_DS41;    CTX_NOW=${CONTEXT:-8192} ;;
-        inkling) ENGINE_NOW=$ENGINE_INKLING; CTX_NOW=${CONTEXT:-8192} ;;
-        *)       if [ "$shape" = "q4_lite" ] && [ -x "$ENGINE_Q4LITE" ]; then ENGINE_NOW=$ENGINE_Q4LITE
+        ds41)      ENGINE_NOW=$ENGINE_DS41;      CTX_NOW=${CONTEXT:-8192} ;;
+        inkling)   ENGINE_NOW=$ENGINE_INKLING;   CTX_NOW=${CONTEXT:-8192} ;;
+        nemochonk) ENGINE_NOW=$ENGINE_NEMOCHONK; CTX_NOW=${CONTEXT:-32768} ;;
+        *)         if [ "$shape" = "q4_lite" ] && [ -x "$ENGINE_Q4LITE" ]; then ENGINE_NOW=$ENGINE_Q4LITE
                  else ENGINE_NOW=$ENGINE; fi
                  CTX_NOW=${CONTEXT:-32768} ;;
     esac
-    say "[i] engine $fam: $ENGINE_NOW, cards ${GPUS:-every visible card}, context $CTX_NOW"
+    if [ "$fam" = "nemochonk" ] && [ -z "${GPUS:-}" ]; then
+        say "[i] engine $fam: $ENGINE_NOW, cards 0 (the native engine's default), context $CTX_NOW"
+    else
+        say "[i] engine $fam: $ENGINE_NOW, cards ${GPUS:-every visible card}, context $CTX_NOW"
+    fi
     say "[i] API on http://$BIND_HOST:$PORT (the web page is at /, clients use /v1)"
     cd "$APP"
     exec "$PY" -m "$SERVER" "$@"
@@ -370,6 +382,11 @@ cmd_pack() {
     SHARD=$("$PY" "$APP/generate-run-config.py" --print-model) || exit 1
     if [ "$fam" = "inkling" ]; then
         say "[i] Inkling-2-Mini: the engine reads the GGUF natively - there is no pack to make."
+        say "[i] the model is $SHARD; 'config' prints the run config, 'serve' starts it."
+        return 0
+    fi
+    if [ "$fam" = "nemochonk" ]; then
+        say "[i] NemoChonk: the engine reads the GGUF natively - there is no pack to make."
         say "[i] the model is $SHARD; 'config' prints the run config, 'serve' starts it."
         return 0
     fi
@@ -415,6 +432,11 @@ cmd_mtp() {
         say "    not an MTP layer. Nothing to do."
         return 0
     fi
+    if [ "$(family)" = "nemochonk" ]; then
+        say "[i] this is a NemoChonk GGUF: no Strata MTP pack is generated here."
+        say "    The native engine can use its own optional MTP flags through EXTRA_ARGS."
+        return 0
+    fi
     SRC=${MTP_SRC:-/data/mtp/src}
     QUANT=${MTP_EXPERTS:-q2_0}
     OUT=${MTP_GGUF:-/data/mtp/mtp-$QUANT.gguf}
@@ -433,6 +455,10 @@ cmd_mtp() {
 
 cmd_info() {
     paths
+    if [ "$(family)" = "nemochonk" ]; then
+        SHARD=$("$PY" "$APP/generate-run-config.py" --print-model) || exit 1
+        exec "$ENGINE_NEMOCHONK" --info --model "$SHARD" "$@"
+    fi
     if [ "$(family)" = "inkling" ]; then
         say "[i] Inkling-2-Mini: the engine reads the GGUF natively (no pack). The engine's own view:"
         exec "$ENGINE_INKLING" --info "$@"
@@ -480,8 +506,9 @@ case "$COMMAND" in
     engine)     exec "$ENGINE" "$@" ;;
     ds41)       exec "$ENGINE_DS41" "$@" ;;
     inkling)    exec "$ENGINE_INKLING" "$@" ;;
+    nemochonk)  exec "$ENGINE_NEMOCHONK" "$@" ;;
     health)     exec "$APP/container-healthcheck.sh" ;;
     shell)      cmd_shell "$@" ;;
     help|-h|--help) usage ;;
-    *)          die "unknown command: $COMMAND (try: serve, prepare, pack, mtp, info, config, device, engine, ds41, inkling, health, shell, help)" ;;
+    *)          die "unknown command: $COMMAND (try: serve, prepare, pack, mtp, info, config, device, engine, ds41, inkling, nemochonk, health, shell, help)" ;;
 esac

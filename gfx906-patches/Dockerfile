@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1.7
 #
-# Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon Pro VII, Radeon VII; wave64) - BOTH engines in one image.
+# Strata for AMD gfx906 (Instinct MI50 / MI60, Radeon Pro VII, Radeon VII; wave64) - all engines in one image.
 #
 #   strata          the Qwen engine path (src/qwen*, src/program, src/core, src/kernels)
 #   strata-dsv41    the DeepSeek-V4.1 engine path (src/dsv41: its own binary and its own server "arch")
+#   strata-nemochonk-pr the native NemoChonk GGUF engine (standalone HIP build)
 #
 # One binary runs one model, and serve/server.py picks the engine from the run config it was given: generate-run-config.py writes
 # `strata` for a Qwen GGUF and `strata-dsv41` for a DeepSeek-V4.1 pack, so this one container serves either family -
@@ -22,7 +23,7 @@
 # compile-checked and community-tested, not maintainer-tested.  If a nightly misbehaves, pin another date (ROCM_VERSION)
 # or a stable release (ROCM_BASE_URL=https://stable.repo.amd.com/rocm/core/tarball).
 #
-# Both engines are gfx906's opt-in HIP backend through the wave64 compat layer (-DSTRATA_HIP_GFX906=ON), not the wave32
+# The main engines use gfx906's opt-in HIP backend through the wave64 compat layer (-DSTRATA_HIP_GFX906=ON), not the wave32
 # RDNA backend (-DSTRATA_ENABLE_HIP): strata/docs/AMD_HIP.md, "gfx906 ... built from source".  There is no ready-made engine
 # package for gfx906, so this image builds the binaries and starts `python -m serve.server --engine strata --config ...`;
 # `strata launch` (which installs signed engine packages) is not used.
@@ -42,8 +43,8 @@
 #   rocm     plain base + the TheRock gfx906 tarball in /opt/rocm, its layout checked (runtime libraries, a gfx906
 #            kernel pack, the compiler, the device libraries), and the resolved paths written to
 #            /opt/rocm/.strata-rocm-info
-#   builder  rocm + build tools: the patches, the two source checks, then the three binaries (strata, strata-dsv41,
-#            strata-device)
+#   builder  rocm + build tools: the patches, the two source checks, then the main, q4_lite and native NemoChonk
+#            engines, plus strata-device
 #   runtime  plain base + the ROCm tree copied in (no compilers from the build) + the server and the engines
 #
 # Build arguments (all optional):
@@ -54,7 +55,7 @@
 #   ROCM_TARBALL        the file name under ROCM_BASE_URL                  therock-dist-linux-gfx906-<version>.tar.gz
 #   ROCM_TARBALL_URL    the whole URL; overrides the three above (a mirror, a file server, an older release)
 #   ROCM_TARBALL_SHA256 sha256 of the tarball; optional, and the build says when it was not checked
-#   STRATA_VERSION      the engine's project() version, for the image label   0.1.84
+#   STRATA_VERSION      the engine's project() version, for the image label   0.1.96
 #   STRATA_PORTABLE     ON: one binary for older CPUs (AVX2 floor), like the community MI50 build
 #   STRATA_BUILD_JOBS   parallel compile jobs                              the builder's CPU count
 #   STRATA_CMAKE_ARGS   extra CMake flags, as one string (appended to the configure line)
@@ -419,13 +420,52 @@ RUN set -eu; \
     test -x /build-q4/strata; \
     echo "q4_lite engine built"
 
+# NemoChonk is a separate native engine, not one of the main engine's CUDA-only
+# targets.  Build the upstream standalone HIP project with the same patched
+# source tree and ROCm toolchain.  This produces the binary serve's
+# strata-nemochonk family expects for native GGUF models.
+RUN set -eu; \
+    . "$ROCM_ROOT/.strata-rocm-info"; \
+    export HIP_PLATFORM=amd \
+           HIP_PATH="$ROCM_ROOT" \
+           HIPCXX="$STRATA_HIP_C_COMPILER" \
+           HIP_DEVICE_LIB_PATH="$STRATA_ROCM_DEVICE_LIBS" \
+           ROCM_PATH="$ROCM_ROOT" \
+           PATH="$STRATA_HIP_LLVM_BIN:$ROCM_ROOT/bin:$PATH"; \
+    jobs="${STRATA_BUILD_JOBS:-}"; \
+    if [ -z "$jobs" ]; then jobs=$(nproc); if [ "$jobs" -gt 16 ]; then jobs=16; fi; fi; \
+    cmake -S /src/strata/engine/src/nemochonk/hip -B /build-nc -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DNC_HIP_ARCH=gfx906 \
+        -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+        -DCMAKE_C_COMPILER="$STRATA_HIP_C_COMPILER" \
+        -DCMAKE_CXX_COMPILER="$STRATA_HIP_COMPILER" \
+        -DCMAKE_HIP_COMPILER="$STRATA_HIP_COMPILER" \
+        -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_ROOT" \
+        -DCMAKE_PREFIX_PATH="$ROCM_ROOT" \
+        -DCMAKE_HIP_FLAGS="--rocm-path=$ROCM_ROOT --rocm-device-lib-path=$STRATA_ROCM_DEVICE_LIBS" \
+        ${STRATA_CMAKE_ARGS} > /build-nc-configure.log 2>&1 || { tail -40 /build-nc-configure.log >&2; exit 1; }; \
+    status=0; \
+    nice -n 10 cmake --build /build-nc --target strata-nemochonk-pr -j "$jobs" > /build-nc-build.log 2>&1 || status=$?; \
+    if [ "$status" -ne 0 ]; then \
+        echo "---- the NemoChonk HIP build failed; its last lines ----" >&2; \
+        { grep -n -E 'error:|FAILED:' /build-nc-build.log || true; } | head -30 >&2; \
+        tail -50 /build-nc-build.log >&2; \
+        exit "$status"; \
+    fi; \
+    test -x /build-nc/strata-nemochonk-pr; \
+    if LD_LIBRARY_PATH="$ROCM_ROOT/lib:$ROCM_ROOT/lib64" ldd /build-nc/strata-nemochonk-pr 2>/dev/null | grep 'not found'; then \
+        echo "the NemoChonk engine is missing shared libraries" >&2; exit 1; \
+    fi; \
+    echo "NemoChonk HIP engine built"
+
 # ----------------------------------------------------------------------------------------------------------------
 # Stage 3: the runtime - the same ROCm tree (without the build tools), the server and the built engine.
 # ----------------------------------------------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS runtime
 
 ARG ROCM_ROOT=/opt/rocm
-ARG STRATA_VERSION=0.1.84   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
+ARG STRATA_VERSION=0.1.96   # the project() version in the tree (engine/CMakeLists.txt), for the image label only
 
 LABEL org.opencontainers.image.title="Strata (AMD gfx906)" \
       org.opencontainers.image.description="Strata inference engine built for AMD gfx906 (MI50/MI60/Radeon VII, wave64) on ROCm from TheRock, with the OpenAI/Anthropic-compatible server" \
@@ -504,7 +544,9 @@ COPY strata/terminal/serve/ /opt/strata/serve/
 COPY gfx906-patches/serve-ds41/serve_ds41 /opt/strata/serve_ds41
 COPY strata/terminal/strata_control/ /opt/strata/strata_control/
 COPY strata/terminal/strata_cli/ /opt/strata/strata_cli/
-COPY strata/terminal/tools/ /opt/strata/tools/
+# Copy from the builder, not the raw context: patches such as 0013 may change
+# terminal/tools, and the runtime must contain the patched tokenizer reader.
+COPY --from=builder /src/strata/terminal/tools/ /opt/strata/tools/
 # the vendored DeepSeek engine's tools (the packer, its smoke test and tune): installed into the build tree by
 # apply-source-patches.sh, so they come from the builder stage rather than from this context
 COPY --from=builder /src/strata/terminal/tools/dsv41 /opt/strata/tools/dsv41
@@ -518,6 +560,7 @@ COPY --from=builder /build/strata-dsv41 /opt/strata/engine/strata-dsv41
 # strata-inkling is built by the src/inkling2 subproject; the build step copies it to /build/strata-inkling
 COPY --from=builder /build/strata-inkling /opt/strata/engine/strata-inkling
 COPY --from=builder /build-q4/strata /opt/strata/engine/strata-q4lite
+COPY --from=builder /build-nc/strata-nemochonk-pr /opt/strata/engine/strata-nemochonk-pr
 COPY --from=builder /build/strata-device /opt/strata/engine/strata-device
 
 COPY gfx906-patches/container-entrypoint.sh /opt/strata/container-entrypoint.sh
@@ -542,6 +585,7 @@ ENV STRATA_APP=/opt/strata \
     STRATA_ENGINE=/opt/strata/engine/strata \
     STRATA_ENGINE_DS41=/opt/strata/engine/strata-dsv41 \
     STRATA_ENGINE_INKLING=/opt/strata/engine/strata-inkling \
+    STRATA_ENGINE_NEMOCHONK=/opt/strata/engine/strata-nemochonk-pr \
     STRATA_ENGINE_Q4LITE=/opt/strata/engine/strata-q4lite \
     STRATA_ROCM_PATH=${ROCM_ROOT} \
     STRATA_ROCM_LIB=${ROCM_ROOT}/lib \

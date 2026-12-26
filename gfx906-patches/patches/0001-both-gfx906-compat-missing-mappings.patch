@@ -44,7 +44,7 @@
 #
 # --- the patch -------------------------------------------------------------------------------------------------
 diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
-index ee9b22599..6e8eabe75 100644
+index 32c1c6c7d..aeee4540c 100644
 --- a/engine/include/strata/platform/hip_compat/strata_hip.h
 +++ b/engine/include/strata/platform/hip_compat/strata_hip.h
 @@ -76,6 +76,30 @@

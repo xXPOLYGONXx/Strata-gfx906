@@ -35,10 +35,10 @@
 # tree: prefill/iq_kernels.cu is untouched here; the prompt path's kernels are a separate step.
 #
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index ffca5c00c..1e46ffddd 100644
+index 10623708a..bc31818af 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -4844,8 +4844,26 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
+@@ -5039,8 +5039,26 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
                     const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X, float* gate, float* up, float* h,
                     block_q8_1* hq, float* out, long long nh) {
@@ -67,7 +67,7 @@ index ffca5c00c..1e46ffddd 100644
  }
  
  // ---- EXPDEC launch: knobs, shapes, rows per block
-@@ -9172,11 +9190,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+@@ -9591,11 +9609,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      static const bool v2k = [] {
          const char* v = std::getenv("STRATA_EXPERT_V2K");
          if (v != nullptr && v[0] != '\0') return v[0] == '1';
@@ -87,7 +87,7 @@ index ffca5c00c..1e46ffddd 100644
  #if defined(_WIN32)
          // round 0215 (Strix Halo, Windows gfx1151, UD-Q4_K_XL, DFlash2 serve, 16 request pairs): window time -4.0 % (16 of 16 pairs faster,
          // mean x1.040, range x1.020-1.056, the same window and token count in every pair); STRATA_EXPERT_V2K=0 turns it off
-@@ -9194,9 +9219,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+@@ -9613,9 +9638,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
      const bool halo_skip_v2k = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active()) && std::getenv("STRATA_EXPERT_V2K") == nullptr;
      const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
@@ -107,7 +107,7 @@ index ffca5c00c..1e46ffddd 100644
          const long long nh = (long long) cap_entries * L.n_ff;
  #define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
          if (q36geo) {
-@@ -9212,6 +9245,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+@@ -9631,6 +9664,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
          else if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
          else if (L.gu_type == 12) STRATA_V2K(12, 8);
          else if (L.d_type == 7) STRATA_V2K(13, 7);

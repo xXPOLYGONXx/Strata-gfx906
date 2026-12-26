@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """generate-run-config.py - write the Strata engine run config for the gfx906 container, for either engine.
 
-This image carries all three of Strata's engines:
+This image carries all four of Strata's engines:
 
-    strata          the Qwen path      (a Qwen GGUF, packed by tools/iq_pack.py)
-    strata-dsv41    the DeepSeek path  (a DeepSeek-V4.1 GGUF, packed by tools/dsv41/pack_gguf.py)
-    strata-inkling  the Inkling path   (an Inkling-2-Mini GGUF, read natively - no pack)
+    strata            the Qwen path      (a Qwen GGUF, packed by tools/iq_pack.py)
+    strata-dsv41      the DeepSeek path  (a DeepSeek-V4.1 GGUF, packed by tools/dsv41/pack_gguf.py)
+    strata-inkling    the Inkling path   (an Inkling-2-Mini GGUF, read natively - no pack)
+    strata-nemochonk-pr the NemoChonk path (a NemoChonk GGUF, read natively - no pack)
 
 One binary runs one model, and which one is not a guess: the GGUF's own metadata says so (`general.architecture` -
-`deepseek41` is DeepSeek-V4.1-Flash, `inkling2_loop`/`inkling2` is Inkling-2-Mini, anything else is served by the
-Qwen engine).  This script reads that, then writes the run config serve/server.py needs for it: the engine binary,
-its arguments, the pack, the tokenizer, the cards and the port.
+`deepseek41` is DeepSeek-V4.1-Flash, `inkling2_loop`/`inkling2` is Inkling-2-Mini, `nemochonk` is NemoChonk, anything
+else is served by the Qwen engine).  This script reads that, then writes the run config serve/server.py needs for it:
+the engine binary, its arguments, the pack, the tokenizer, the cards and the port.
 
   python3 generate-run-config.py --out /data/config/strata.json      # or .../strata-dsv41.json, .../strata-inkling.json
   python3 generate-run-config.py --print                            # the same JSON on stdout, nothing written
   python3 generate-run-config.py --print-model                      # the shard 1 `pack` hands to the packer
-  python3 generate-run-config.py --print-family                      # "qwen", "ds41" or "inkling": which engine runs
+  python3 generate-run-config.py --print-family                      # "qwen", "ds41", "inkling" or "nemochonk"
   python3 generate-run-config.py --print-config-path                 # the run config this model needs
   python3 generate-run-config.py --print-shape                       # flash_next | q4_lite | unknown: the geometry it needs
 
@@ -36,6 +37,7 @@ APP = os.environ.get("STRATA_APP", "/opt/strata")
 ENGINE_QWEN = os.environ.get("STRATA_ENGINE", os.path.join(APP, "engine", "strata"))
 ENGINE_DS41 = os.environ.get("STRATA_ENGINE_DS41", os.path.join(APP, "engine", "strata-dsv41"))
 ENGINE_INKLING = os.environ.get("STRATA_ENGINE_INKLING", os.path.join(APP, "engine", "strata-inkling"))
+ENGINE_NEMOCHONK = os.environ.get("STRATA_ENGINE_NEMOCHONK", os.path.join(APP, "engine", "strata-nemochonk-pr"))
 # The Qwen4-35B-A3B engine: the same sources with -DSTRATA_GEOMETRY=q4_lite (the geometry is a compile-time choice,
 # strata/docs/QWEN4_35B.md).  generate-run-config.py picks it for a q4_lite-shaped GGUF when the image carries it.
 ENGINE_Q4LITE = os.environ.get("STRATA_ENGINE_Q4LITE", os.path.join(APP, "engine", "strata-q4lite"))
@@ -282,8 +284,8 @@ def pick_model() -> Path:
 
 
 def family_of(shard1: Path) -> str:
-    """The engine this model needs: "ds41" for a DeepSeek-V4.1 GGUF, "inkling" for an Inkling-2-Mini GGUF, "qwen"
-    for everything the Qwen engine runs."""
+    """The engine this model needs: "ds41" for DeepSeek-V4.1, "inkling" for Inkling-2,
+    "nemochonk" for NemoChonk, and "qwen" for everything the Qwen engine runs."""
     forced = env_str("FAMILY").lower()
     if forced in ("auto", "detect"):     # the compose file's default: decide from the GGUF itself
         forced = ""
@@ -291,15 +293,19 @@ def family_of(shard1: Path) -> str:
         return "ds41"
     if forced in ("inkling", "inkling2", "inkling2_loop"):
         return "inkling"
+    if forced in ("nemochonk", "nemo"):
+        return "nemochonk"
     if forced in ("qwen", "qwen4exp"):
         return "qwen"
     if forced:
-        fail(f'FAMILY must be auto, qwen, ds41 or inkling, not {forced!r}')
+        fail(f'FAMILY must be auto, qwen, ds41, inkling or nemochonk, not {forced!r}')
     arch = gguf_architecture(shard1)
     if arch == "deepseek41":
         return "ds41"
     if arch in ("inkling2_loop", "inkling2"):
         return "inkling"
+    if arch == "nemochonk":
+        return "nemochonk"
     if arch:
         print(f"[config] GGUF architecture {arch!r}: the Qwen engine", file=sys.stderr, flush=True)
     else:
@@ -320,7 +326,8 @@ def model_name(shard1: Path, default: str) -> str:
 def config_path(family: str) -> Path:
     """One run config per engine: swapping the model's family then does not need STRATA_CONFIG_RESET."""
     data = Path(os.environ.get("STRATA_DATA_DIR", "/data"))
-    name = {"ds41": "strata-dsv41.json", "inkling": "strata-inkling.json"}.get(family, "strata.json")
+    name = {"ds41": "strata-dsv41.json", "inkling": "strata-inkling.json",
+            "nemochonk": "strata-nemochonk.json"}.get(family, "strata.json")
     return data / "config" / name
 
 
@@ -529,6 +536,91 @@ def build_ds41(shard1: Path) -> dict:
     return cfg
 
 
+# ---------------------------------------------------------------- the NemoChonk engine's config
+def ensure_nemochonk_tokenizer(shard1: Path) -> Path:
+    """Extract the GGUF's own Tekken tokenizer into the writable data volume.
+
+    Patch 0013 teaches strata_tokenizer the GGUF's exact ``tekken-num3`` name;
+    the resulting directory is the same serve format as the other native GGUF
+    families.  The model directory is normally read-only, so never write beside
+    the weights.
+    """
+    base = Path(env_str("TOKENIZER_DIR", str(Path(os.environ.get("STRATA_DATA_DIR", "/data")) / "tokenizer" / "nemochonk")))
+    if (base / "vocab.json").is_file():
+        return base
+    tools = Path(APP) / "tools"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    try:
+        import strata_tokenizer
+    except ImportError as e:
+        fail(f"cannot import tools/strata_tokenizer.py from {tools}: {e}")
+    base.mkdir(parents=True, exist_ok=True)
+    print(f"[config] extracting the NemoChonk tokenizer from {shard1.name} into {base}", file=sys.stderr, flush=True)
+    try:
+        strata_tokenizer.extract_dir(str(shard1), str(base))
+    except Exception as e:
+        fail(f"cannot extract the NemoChonk tokenizer from {shard1}: {e}")
+    if not (base / "vocab.json").is_file():
+        fail(f"the NemoChonk tokenizer extraction wrote no vocab.json into {base}")
+    return base
+
+
+def build_nemochonk(shard1: Path) -> dict:
+    """NemoChonk reads its GGUF natively; serve supplies token ids and text.
+
+    Dynamic expert promotion is deliberately off by default on gfx906.  Its
+    host-side promotion arena duplicates the expert store and can exhaust RAM
+    on Flash-sized models.  Static placement plus the model's optional
+    ``nemochonk.eprof`` is both memory-safe and substantially faster; set
+    PROMOTE=3 to opt back into dynamic promotion.
+    """
+    name = model_name(shard1, "nemochonk")
+    args: list[str] = [
+        "--model", str(shard1),
+        "--ctx", env_str("CONTEXT", "32768"),
+        "--chunk", env_str("CHUNK", "1024"),
+        "--promote", env_str("PROMOTE", "0"),
+        "--expert-profile", env_str("EXPERT_PROFILE", "auto"),
+        "--kv", env_str("KV", "bf16"),
+    ]
+    # The native engine's own default is one GPU (GPU 0).  GPUS is the explicit
+    # multi-card opt-in; leaving it empty must not silently claim every card.
+    gpus = env_ints("GPUS")
+    if gpus:
+        args += ["--gpu-ids", ",".join(str(g) for g in gpus)]
+    if env_str("CPU_THREADS"):
+        args += ["--cpu-threads", env_str("CPU_THREADS")]
+    extra = env_str("EXTRA_ARGS")
+    if extra:
+        args += shlex.split(extra)
+
+    cfg: dict = {
+        "exe": ENGINE_NEMOCHONK,
+        "args": args,
+        "cwd": APP,
+        "tokenizer": str(ensure_nemochonk_tokenizer(shard1)),
+        "model_name": name,
+        "arch": "nemochonk",
+        "log": os.path.join(env_str("LOG_DIR", DEFAULT_LOG_DIR), "strata-nemochonk.log"),
+        "lib_dirs": [ROCM_LIB] if Path(ROCM_LIB).is_dir() else [],
+        "host": env_str("BIND_HOST", "0.0.0.0"),
+        "port": env_int("PORT", 8080),
+        "backend": "hip",
+        # The native NemoChonk serve loop is sequential, including on HIP.
+        "parallel": 1,
+        "engine_ready_s": env_int("ENGINE_READY_S", 3600),
+    }
+    if gpus:
+        cfg["gpu"] = gpus
+    key = env_str("API_KEY")
+    if key and not env_bool("NO_API_KEY"):
+        cfg["api_key"] = key
+    if not os.path.isfile(ENGINE_NEMOCHONK):
+        fail(f"the engine {ENGINE_NEMOCHONK} is missing from this image")
+    return cfg
+
+
 # ---------------------------------------------------------------- the Inkling engine's config
 def ensure_inkling_tokenizer(shard1: Path) -> Path:
     """The GGUF carries the whole tokenizer in its metadata (o200k BPE, 200,058 tokens, the chat template); the server
@@ -605,7 +697,7 @@ def build_inkling(shard1: Path) -> dict:
 def build() -> tuple[dict, str, Path]:
     shard1 = pick_model()
     family = family_of(shard1)
-    cfg = {"ds41": build_ds41, "inkling": build_inkling}.get(family, build_qwen)(shard1)
+    cfg = {"ds41": build_ds41, "inkling": build_inkling, "nemochonk": build_nemochonk}.get(family, build_qwen)(shard1)
     return cfg, family, shard1
 
 
@@ -655,9 +747,17 @@ def main(argv: list[str]) -> int:
         print(f"[config] model {cfg['model_name']}: {shard1}", file=sys.stderr, flush=True)
         # the Inkling engine reads the GGUF natively: it has no --pack, and the line must not assume one
         pack = args[args.index("--pack") + 1] if "--pack" in args else "(native GGUF, no pack)"
-        print(f"[config] cards {cfg.get('gpu', 'every visible card')}, "
-              f"context {args[args.index('--max-context') + 1]}, pack {pack}",
+        context_flag = "--max-context" if "--max-context" in args else "--ctx"
+        context = args[args.index(context_flag) + 1] if context_flag in args else "?"
+        cards = cfg.get("gpu")
+        if cards is None:
+            cards = "[0] (native default)" if family == "nemochonk" else "every visible card"
+        print(f"[config] cards {cards}, "
+              f"context {context}, pack {pack}",
               file=sys.stderr, flush=True)
+        if family == "nemochonk":
+            print("[config] the NemoChonk engine reads the GGUF natively: there is no pack to make; "
+                  "dynamic expert promotion defaults off (PROMOTE=3 opts in).", file=sys.stderr, flush=True)
         if family == "inkling":
             print("[config] the Inkling engine reads the GGUF natively: there is no pack to make.", file=sys.stderr, flush=True)
         if family == "qwen" and "--mtp" not in args:

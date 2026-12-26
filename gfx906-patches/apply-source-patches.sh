@@ -48,6 +48,18 @@ ROOT=$(CDPATH= cd -- "$ROOT" && pwd)
 if [ "${SKIP_FILES:-0}" = "1" ]; then
     say "[files] SKIP_FILES=1: not installing added-source-files/"
 elif [ -d "$FILES" ]; then
+    # v0.2.44 upstream ships its own native src/dsv41.  The fork's vendored gfx906
+    # engine is an overlay, not a patch of that tree: remove the native directories
+    # first so files which exist only upstream cannot leak into the vendored build.
+    # The vendored CMake module is the marker that this overlay is intended.
+    if [ -f "$FILES/engine/cmake/strata_dsv41.cmake" ] && [ -d "$FILES/engine/src/dsv41" ]; then
+        for rel in engine/src/dsv41 engine/include/strata/dsv41 terminal/tools/dsv41; do
+            if [ -d "$ROOT/$rel" ]; then
+                rm -rf "$ROOT/$rel"
+                say "[files] $rel: removed upstream/native copy for the vendored gfx906 overlay"
+            fi
+        done
+    fi
     # one file at a time (no -r merge): these paths are new files this container owns
     (cd "$FILES" && find . -type f -print) | while IFS= read -r rel; do
         rel=${rel#./}

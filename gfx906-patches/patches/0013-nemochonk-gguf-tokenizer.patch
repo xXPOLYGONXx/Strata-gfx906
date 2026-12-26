@@ -1,0 +1,39 @@
+# backend: nemochonk (the native GGUF serve path on gfx906)
+# 0013 - read the community NemoChonk GGUF tokenizer without changing its tokenization.
+#
+# NemoChonk GGUFs carry tokenizer.ggml.pre=tekken-num3, while Strata's own
+# converted tokenizer directories use pre=nemochonk.  Both names denote the
+# Tekken v15 rule already implemented as NEMOCHONK_PATTERN.  Accept that exact
+# GGUF name (not every tekken-* variant), and ship that rule when extracting the
+# serve tokenizer.  This lets generate-run-config.py use the model's own GGUF
+# metadata for native NemoChonk serving; no weights or token ids are changed.
+diff --git a/terminal/tools/strata_tokenizer.py b/terminal/tools/strata_tokenizer.py
+index 32101afcc..eeaf5baae 100644
+--- a/terminal/tools/strata_tokenizer.py
++++ b/terminal/tools/strata_tokenizer.py
+@@ -145,7 +145,10 @@ NEMOCHONK_PATTERN = (
+     r"|\s+(?!\S)"
+     r"|\s+"
+ )
+-NEMOCHONK_PRES = ("nemochonk",)       # only the name Strata's own tokenizer directory writes: a GGUF's `tekken-*` pre names are NOT claimed (their digit rule has not been checked against this one)
++# Strata's own directories use "nemochonk".  The GGUF conversion used by the
++# community NemoChonk models names the same Tekken v15 rule "tekken-num3"; accept
++# that exact name too, but do not guess at other tekken-* variants.
++NEMOCHONK_PRES = ("nemochonk", "tekken-num3")
+
+
+ def _sequence_findall(patterns, text: str) -> list[str]:
+@@ -666,8 +669,11 @@ def extract_dir(gguf_path, tok_dir) -> dict:
+         "add_bos_token": False,
+         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
+         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed for the declared `pre` type.
+-        "pre_pattern": O200K_PATTERN if is_o200k else (list(DEEPSEEK3_PATTERNS) if kind == "deepseek3" else QWEN35_PATTERN),
+-        "pre_pattern_source": ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
++        "pre_pattern": (NEMOCHONK_PATTERN if kind == "nemochonk" else
++                        O200K_PATTERN if is_o200k else
++                        (list(DEEPSEEK3_PATTERNS) if kind == "deepseek3" else QWEN35_PATTERN)),
++        "pre_pattern_source": ("Tekken v15 / NemoChonk pre_tokenizer" if kind == "nemochonk"
++                               else "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+                                else "deepseek3 sequence pre_tokenizer" if kind == "deepseek3"
+                                else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
+     }

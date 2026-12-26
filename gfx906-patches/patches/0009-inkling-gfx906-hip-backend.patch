@@ -1,52 +1,32 @@
 # backend: inkling (the strata-inkling engine only; the Qwen and DeepSeek engines do not build src/inkling2)
 # 0009 - build strata-inkling's multi-gen HIP backend for gfx906, the way the v0.2.21 port did it.
 #
-# The inkling2 subproject enables the CUDA language and demands the CUDA toolkit whenever STRATA_ENABLE_CUDA is on -
-# and the gfx906 backend turns that on (it compiles the CUDA sources as HIP through the compat layer).  Upstream builds
-# strata-inkling on NVIDIA only, which is why this container carried it with STRATA_BUILD_INKLING2=OFF until now.
-#
-# Three guards, the same shape as the v0.2.21 port's 0003 (that branch's history: "inkling runs on the MI50 GPU via
-# its HIP backend", --selfcheck --gpu PASS on an MI50, 33.9 tok/s on Inkling-2-Mini SQ-10):
-#   - the NVIDIA-only CUDA plug-in (strata_inkling_ep_cuda, sm_70..sm_121a, Blackwell FP4 tensor cores) is skipped
-#     under STRATA_HIP_GFX906, along with the cuda/ subdirectory that goes with it;
+# Refreshed for v0.2.40: upstream now carries the first two hunks of the old patch itself - the NVIDIA-only CUDA
+# plug-in (strata_inkling_ep_cuda) and the cuda/ subdirectory are skipped under STRATA_HIP_GFX906 in
+# src/inkling2/CMakeLists.txt - so what remains is the two hunks below:
 #   - the multi-gen HIP backend (src/inkling2/hip, compiled with clang++ -x hip by its own custom command) builds
 #     under STRATA_HIP_GFX906 too, with gfx906 as its only architecture.  Its width-32 shuffle reductions run on
 #     32-lane segments and are correct on wave64, and its no-WMMA path (the INK_RDNA2 lane, which ink_hip_common.hip.h
 #     extends to __gfx906__) is what a gfx906 card has no matrix cores for anyway.
+#   - and one hunk in src/inkling2/hip/CMakeLists.txt that the first gfx906 run found: the backend's custom command
+#     compiles with raw clang++ flags and does not inherit the project's STRATA_HIP_GFX906 definition, so the copy of
+#     core/vmm.cpp inside the backend compiled its HIP VMM branch (meant for the wave32 RDNA builds).  The card reports
+#     virtual-memory support, the elastic K/V pool mapped through hipMemMap/hipMemSetAccess, and none of it ever
+#     completed: the engine hung at its first forward pass with the GPU at 0% and the process parked in
+#     drm_syncobj_array_wait (reproduced on the MI60; STRATA_HIP_VMM=0 from outside - which reaches the same code's
+#     off switch - made the very same start and bench pass).  The hunk passes -DSTRATA_HIP_GFX906=1 to the custom
+#     command when gfx906 is in its architecture list, so vmm.cpp compiles its "no virtual memory" fallback and the
+#     elastic pools stay off, exactly as in the main engine's gfx906 build.
 #
 # Compile- and link-level: whether the engine's own gfx906 runtime behaviour matches the RDNA measurements is a
 # question for the selfcheck and the bench, not for this patch.
 #
-# And one hunk in src/inkling2/hip/CMakeLists.txt that the first gfx906 run found: the backend's custom command
-# compiles with raw clang++ flags and does not inherit the project's STRATA_HIP_GFX906 definition, so the copy of
-# core/vmm.cpp inside the backend compiled its HIP VMM branch (meant for the wave32 RDNA builds).  The card reports
-# virtual-memory support, the elastic K/V pool mapped through hipMemMap/hipMemSetAccess, and none of it ever
-# completed: the engine hung at its first forward pass with the GPU at 0% and the process parked in
-# drm_syncobj_array_wait (reproduced on the MI60; STRATA_HIP_VMM=0 from outside - which reaches the same code's
-# off switch - made the very same start and bench pass).  The hunk passes -DSTRATA_HIP_GFX906=1 to the custom
-# command when gfx906 is in its architecture list, so vmm.cpp compiles its "no virtual memory" fallback and the
-# elastic pools stay off, exactly as in the main engine's gfx906 build.  With it: --selfcheck PASS (backend=hip,
-# gfx906) and --bench completes (prefill 54 ppts, decode 6.9 tps on one card, the hybrid expert path).
-#
 diff --git a/engine/src/inkling2/CMakeLists.txt b/engine/src/inkling2/CMakeLists.txt
-index 678a88591..f945c8763 100644
+index 27acb2959..f945c8763 100644
 --- a/engine/src/inkling2/CMakeLists.txt
 +++ b/engine/src/inkling2/CMakeLists.txt
-@@ -192,7 +192,7 @@ if(STRATA_BUILD_TESTS)
- endif()
- 
- # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
--if(STRATA_ENABLE_CUDA)
-+if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
-   if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
-     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-   endif()
-@@ -236,10 +236,13 @@ if(STRATA_ENABLE_CUDA)
-   target_link_libraries(strata-inkling PRIVATE strata_inkling_ep_cuda)
-   target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_EP_CUDA=1)
- endif()
--if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
-+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+@@ -239,7 +239,10 @@ endif()
+ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
    add_subdirectory(cuda)
  endif()
 -if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND STRATA_ENABLE_HIP)

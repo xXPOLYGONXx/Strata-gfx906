@@ -11,13 +11,15 @@ guide does not mention.
 ```
 strata          the Qwen engine      (src/program, src/core, src/kernels, src/prefill; packed by tools/iq_pack.py)
 strata-dsv41    the DeepSeek engine  (src/dsv41: DeepSeek-V4.1-Flash; packed by tools/dsv41/pack_gguf.py)
+strata-inkling  the Inkling engine   (native Inkling-2-Mini GGUF)
+strata-nemochonk-pr the native NemoChonk GGUF engine (standalone HIP build)
 ```
 
 One binary runs one model, and which one is not a choice you make: the model's own GGUF metadata says so
-(`general.architecture` — `deepseek41` is DeepSeek-V4.1-Flash, anything else goes to the Qwen engine).
-`generate-run-config.py` reads it, writes the run config for that engine, and `serve/server.py` starts it. So one
-container serves one model of either family, and the settings that only one engine reads are marked **(Qwen)** and
-**(DeepSeek)** below.
+(`general.architecture` — `deepseek41` is DeepSeek-V4.1-Flash, `inkling2_loop`/`inkling2` is Inkling-2-Mini,
+`nemochonk` is NemoChonk, anything else goes to the Qwen engine). `generate-run-config.py` reads it, writes the run
+config for that engine, and `serve/server.py` starts it. So one container serves one model of any family, and the
+settings that only one engine reads are marked **(Qwen)**, **(DeepSeek)**, **(Inkling)** or **(NemoChonk)** below.
 
 gfx906 is an opt-in, community-tested backend: the maintainers own no gfx906 card. Read
 [strata/docs/AMD_HIP.md](../strata/docs/AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source), and
@@ -27,8 +29,10 @@ gfx906 is an opt-in, community-tested backend: the maintainers own no gfx906 car
 
 | Model | Engine | Pack | Notes |
 | --- | --- | --- | --- |
-| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` 0.1.77 | `tools/iq_pack.py` | built from this tree; `strata --families` in the image lists what the binary runs |
-| DeepSeek-V4.1-Flash | `strata-dsv41` 0.1.59 | `tools/dsv41/pack_gguf.py` | **vendored** (see below); 257 GB (2.00 bpw), 274 GB (2.25 bpw) or 508 GB (UD-Q8_K_XL) of GGUF; the experts stream from VRAM, RAM and the disk |
+| Qwen3.8-Flash-Next and the other Qwen MoE families (`qwen4exp`) | `strata` 0.1.96 / `strata-q4lite` | `tools/iq_pack.py` | built from this tree; `strata --families` in the image lists what the binary runs |
+| DeepSeek-V4.1-Flash | `strata-dsv41` 0.1.96, vendored engine 0.1.59 | `tools/dsv41/pack_gguf.py` | **vendored** (see below); 257 GB (2.00 bpw), 274 GB (2.25 bpw) or 508 GB (UD-Q8_K_XL) of GGUF; the experts stream from VRAM, RAM and the disk |
+| Inkling-2-Mini | `strata-inkling` 0.1.83 | native GGUF | gfx906 HIP backend; no pack |
+| NemoChonk Nano and Flash | `strata-nemochonk-pr` 0.1.96 | native GGUF | standalone HIP build; no pack; optional sibling `nemochonk.eprof` |
 
 The Qwen path is built from the sources of the `strata/` submodule — the upstream tree, pinned to a release tag. The
 DeepSeek path no longer is: upstream removed the engine in **v0.2.14** (commit series "DeepSeek out (1/7)..(7/7)"), so
@@ -45,7 +49,7 @@ serve-ds41/serve_ds41/                 v0.2.13's serve/ package, renamed: the De
 and builds it with `-DSTRATA_BUILD_DSV41=ON`. The engine's gfx906 changes — no matrix-core kernels, the F32 ones
 instead — are part of the vendored copy, because that code is ours to ship now: the same guards this folder used to
 carry as patches `0003`-`0006` against the 0.2.7 tree, re-derived for 0.1.59. `added-source-files/src/dsv41/GFX906-CHANGES.md`
-lists the six files and each change; `patches/README.md` covers the two patches that remain.
+lists the six files and each change; `patches/README.md` covers the complete v0.2.44 patch set.
 
 ## What you need
 
@@ -135,7 +139,9 @@ Three stages:
    cmake -S /src/strata/engine -B /build -G Ninja \
      -DCMAKE_BUILD_TYPE=Release -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF -DSTRATA_BUILD_DSV41=ON \
      -DCMAKE_HIP_ARCHITECTURES=gfx906 -DGPU_TARGETS=gfx906 ... (compiler, device libs)
-   cmake --build /build --target strata strata-dsv41 strata-device
+   cmake --build /build --target strata strata-dsv41 strata-inkling strata-device
+   cmake -S /src/strata/engine/src/nemochonk/hip -B /build-nc -DNC_HIP_ARCH=gfx906 ...
+   cmake --build /build-nc --target strata-nemochonk-pr
    ```
 
    The configure line is the one from `strata/docs/AMD_HIP.md`, with the compiler and device libraries the `rocm` stage found,
@@ -156,7 +162,7 @@ Both cost a failed build once; the image now sets them, and the `rocm` stage che
 
 ### The compile step and its log
 
-This is the long step, and it builds **two engines** now: each HIP translation unit is compiled twice (host and gfx906
+This is the long step, and it builds **all engine targets** now: each HIP translation unit is compiled twice (host and gfx906
 device code), `src/kernels/cuda/iq_kernels.cu` is the Qwen engine's largest file, and `src/dsv41/ds4_model.cu` alone is
 550 KB of source. It is the step that needs RAM, too: the repository's own recipes build with `-j2`
 (`strata/docs/AMD_HIP.md`) and its release script with `JOBS=16` (`packaging/build_hip_linux.sh`). The image therefore defaults
@@ -382,24 +388,26 @@ docker exec <container> /opt/strata/container-healthcheck.sh       # container: 
 ## Settings
 
 Everything the container reads is an environment variable in `docker-compose.yml`. The first start writes them into the
-run config (`/data/config/strata.json` or `strata-dsv41.json`); later starts reuse that file until
+run config (`strata.json`, `strata-dsv41.json`, `strata-inkling.json` or `strata-nemochonk.json` under `/data/config/`); later starts reuse that file until
 `STRATA_CONFIG_RESET=1`. `EXTRA_ARGS` passes engine flags the table has no variable for.
 
-**(Qwen)** and **(DeepSeek)** mark a setting one engine reads; the rest are shared.
+**(Qwen)**, **(DeepSeek)**, **(Inkling)** and **(NemoChonk)** mark a setting one engine reads; the rest are shared.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `MODEL_GGUF` | the only `*-00001-of-*.gguf` under `/models` | the model's shard 1 |
 | `MODEL_DIR` | `/models` | where to look for the model |
 | `MODEL_NAME` | from the file name | the name clients see |
-| `FAMILY` | `auto` | which engine: `auto` reads the GGUF's architecture, `qwen` / `ds41` force one |
+| `FAMILY` | `auto` | which engine: `auto` reads the GGUF's architecture; `qwen` / `ds41` / `inkling` / `nemochonk` force one |
 | `PACK_DIR` | `auto` | the pack `pack` writes and `serve` reads (`/data/packs/default`, DeepSeek `/data/packs/dsv41`) |
 | `MTP_DIR` | `/data/mtp/rt` | the draft layer **(Qwen)**; when it is empty, `--mtp`/`--spec` are left out |
-| `EXPERT_PROFILE` | the shipped profile (`-coder` for Coder models) | the expert-cache ranking **(Qwen)** |
+| `EXPERT_PROFILE` | shipped profile (Qwen); `auto` (NemoChonk) | expert-cache ranking **(Qwen)**; automatic sibling `nemochonk.eprof`, explicit path, or `off` **(NemoChonk)** |
+| `TOKENIZER_DIR` | `/data/tokenizer/<family>` | writable extracted tokenizer directory for native GGUF families |
 | `PACK_ARGS` / `DSPARK_GGUF` / `MMPROJ` | – | extra packer arguments / a drafter / a vision tower **(DeepSeek)** |
-| `CONTEXT` | `32768` (Qwen), `8192` (DeepSeek) | `--max-context` (DeepSeek accepts 8K up to 1048576) |
-| `KV` / `KV_RESIDENT` | `int8` / unset | `--kv` / `--kv-resident` **(Qwen)** |
+| `CONTEXT` | `32768` (Qwen/NemoChonk), `8192` (DeepSeek/Inkling) | context length (`--max-context`, or NemoChonk `--ctx`) |
+| `KV` / `KV_RESIDENT` | empty (Qwen `int8`, NemoChonk `bf16`) / unset | `--kv` / `--kv-resident` **(Qwen/NemoChonk)** |
 | `PREFILL` | `512` | `--prefill`: prompt chunk size **(Qwen)** |
+| `CHUNK` / `PROMOTE` | `1024` / `0` | NemoChonk prompt chunk and dynamic expert promotion; `0` is the safe static default **(NemoChonk)** |
 | `SPEC` / `SPEC_MIN_P` | `3` / `0.5` | drafting depth and acceptance floor **(Qwen)** |
 | `VISION` | `off` | `--vision`: pictures through the engine's own tower **(DeepSeek)** |
 | `DSPARK` / `DSPARK_CONF` | `auto` / – | drafting and the drafts' confidence floor **(DeepSeek)** |
@@ -408,14 +416,14 @@ run config (`/data/config/strata.json` or `strata-dsv41.json`); later starts reu
 | `VRAM_RESERVE_MIB` | `1024` | VRAM kept for the driver and other programs (`--vram-reserve-mib` / `--reserve-mib`) |
 | `VRAM_EXPERTS` | engine's own | `--vram-experts`: the experts' share of VRAM, in GB **(DeepSeek)** |
 | `SSD_CACHE` / `SSD_POLICY` | engine's own | `--ssd-cache` (the RAM store, GB) and `--ssd-policy` **(DeepSeek)** |
-| `CPU_THREADS` | the cpuset | `--cpu-threads`: the CPU lane's workers **(DeepSeek)** |
+| `CPU_THREADS` | the cpuset | `--cpu-threads`: the CPU lane's workers **(DeepSeek/NemoChonk)** |
 | `MMAP_EXPERTS` | unset | `--mmap-experts` (DeepSeek: on/off/auto; Qwen: a flag) |
 | `EXPERT_CACHE` | `auto` | `--expert-cache` **(Qwen)** |
-| `GPUS` | every visible card | `0` pins one card; `0,1` uses two (Qwen splits the layers, DeepSeek balances itself); if the cards sit on links of different widths, choose the group deliberately — the narrowest link caps the set |
+| `GPUS` | every visible card (NemoChonk: GPU 0 when unset) | `0` pins one card; `0,1` uses two (Qwen splits the layers, DeepSeek balances itself); if the cards sit on links of different widths, choose the group deliberately — the narrowest link caps the set |
 | `LAYER_SPLIT` | `auto` with two or more cards | the first layer of each later card, e.g. `27` **(Qwen)** |
 | `PARALLEL` | unset: one request at a time | requests decoded together (the engine's batch slots) |
 | `EXTRA_ARGS` | empty | more engine flags, as one string |
-| `ENGINE_READY_S` | `1800` (Qwen), `3600` (DeepSeek) | how long a start may take before the server gives up |
+| `ENGINE_READY_S` | `1800` (Qwen/Inkling), `3600` (DeepSeek/NemoChonk) | how long a start may take before the server gives up |
 | `STRATA_CONFIG_RESET` | `0` | `1`: write the run config again from the environment |
 | `STRATA_API_KEY` / `API_KEY` | made once into `/data/state/api-key` | the API key |
 | `NO_API_KEY` | `0` | `1`: serve without a key (a warning, never a refusal) |
@@ -526,30 +534,34 @@ measurement, not a number to be copied — see "Measuring on your hardware" belo
 
 ## What this build is verified to do
 
-**Built and run (0.2.34, engine 0.1.84).** Same host as the 0.2.29 run below (4 x Instinct MI60 32 GiB, EPYC 7551P,
-125 GiB RAM, AlmaLinux 10, rootless podman). From tag v0.2.34 plus `apply-source-patches.sh` (patches 0001-0008) the
-image builds four binaries, 0 errors:
+**Built and checked (0.2.44, engine 0.1.96).** The patched source targets `strata`, `strata-dsv41`, `strata-inkling`,
+`strata-device`, the separate q4_lite `strata`, and standalone `strata-nemochonk-pr` compile and link for gfx906. The main
+binaries report 0.1.96; DeepSeek reports `0.1.96 build vendored-0.1.59`, and Inkling reports 0.1.83. The full
+`strata-gfx906:0.2.44` image (ID `fd4c8f41dc3f`) also built successfully and contains the native NemoChonk binary and
+patched tokenizer reader.
 
-```
-$ strata --version              -> strata 0.1.84            (flash_next geometry)
-$ strata-q4lite --version       -> strata 0.1.84            (-DSTRATA_GEOMETRY=q4_lite, for Qwen4-35B-A3B)
-$ strata-dsv41 --version        -> strata-dsv41 0.1.84 build vendored-0.1.59
-$ strata-device --list-devices  -> 4 x "AMD Instinct MI60 / MI50", 32.0 GiB each
-```
+Local-model checks on the gfx906 host:
 
-Served, on the finished image (`strata-gfx906:0.2.34`), with `bench-gfx906.sh`:
+- **Qwen3.8 / Qwen4:** short generation smoke tests completed with the patched 0.1.96 binary and q4_lite binary
+  using the local packs/models. These are smoke tests, not performance runs.
+- **Inkling:** native self-check passed on one MI60 (60 CUs, `eff=31.98 GiB`); a 128-token prompt / 4-token generation
+  completed at 45.5 tok/s decode in the final run. The supplied dspark file lacks `fuse_weight`, so drafting was disabled.
+- **DeepSeek:** the binary builds, reports its version, and displays `--help`; no usable local ds4.1 model is present,
+  so end-to-end generation is not claimed.
+- **NemoChonk image:** with the real Nano GGUF mounted read-only, `config --print` and `info` succeeded and a short
+  `/v1/chat/completions` request returned a valid four-token completion (19 prompt tokens). The model profile was
+  unchanged.
+- **NemoChonk:** four-GPU Nano measured 167.84/227.43 tok/s prefill and 36.76/34.77 tok/s decode at 512/4096 prompt
+  tokens, with all 14336 experts VRAM-resident. Flash with `--promote 0` and its supplied profile measured
+  48.53/53.71 tok/s prefill and 17.27/17.07 tok/s decode at about 94% VRAM hits; without the profile it measured
+  9.66/9.49 tok/s at about 50% hits. The container config and `bench-nemochonk.sh` default to static placement and
+  automatic profile discovery. Use an explicit profile copy or read-only mount for controlled A/B runs: `auto` can
+  refresh a writable profile on unload. Dynamic promotion's load-time host-memory OOM remains an opt-in limitation.
 
-- **Qwen3.8-Flash-Next-Q8_0**, four cards, the 0.2.29 pack: ready in 170 s; 1864-token prompt **575.9 tok/s**, short
-  decode **44-46 tok/s**, 512-token generation `stop` with 428 chars of content. One later 1024-token request hit a
-  single HTTP error on an otherwise idle host and the identical sequence passed minutes before it; not chased.
-- **Qwen4-35B-A3B-Q8_0** (trunk view, neutral profile, `--kv fp16`, PLE from shard 2), two cards, served by the
-  image's own `strata-q4lite`: ready in **60 s** (the 0.2.29 run took ~4-11 min), 1834-token prompt **350.9 tok/s**,
-  short decode **56-57 tok/s**, and **no decode collapse after a long prompt** - the 0.2.29 run's open problem
-  (bench-results/2026-12-09-gfx906-0.2.29) did not reproduce; a 1024-token request returned 318 chars of content with
-  `stop`.
-- **DeepSeek-V4.1-Flash**: compiled and linked, not run - no DeepSeek GGUF on this host (the 0.2.15-era set is gone).
+The exact commands, configurations, logs and limitations are in
+`bench-results/2026-12-26-gfx906-v0.2.44-nemochonk/README.md`.
 
-**Built (0.2.29, engine 0.1.77).** Built and run on a gfx906 host — 4 x Instinct MI60 (32 GiB each), EPYC 7551P,
+**Historical (0.2.29, engine 0.1.77).** Built and run on a gfx906 host — 4 x Instinct MI60 (32 GiB each), EPYC 7551P,
 125 GiB of RAM, AlmaLinux 10, rootless podman — with the toolchain this image fetches: TheRock
 `therock-dist-linux-gfx906-10.3.0a20261027`, clang 24. Three binaries compiled and linked from `strata/` at tag v0.2.29
 plus `apply-source-patches.sh` (4 patches), 0 errors, and they report:
@@ -698,6 +710,10 @@ What the code the DeepSeek path had to change still means:
 - **No wave32 cards.** An RDNA card is refused by these binaries; use `strata/docker/Dockerfile` from the tree with the
   `rocm-gfx110x`/`rocm-gfx120x` engine packages for those.
 - **No automatic tuning table.** hipBLASLt is not used on gfx906.
+- **No ds4.1 end-to-end claim on this host.** The vendored binary is build/version checked, but no usable local
+  DeepSeek-V4.1 model is available.
+- **No dynamic-promotion guarantee for NemoChonk Flash.** Use the default `PROMOTE=0` and automatic `nemochonk.eprof`;
+  the engine's dynamic host-promotion path still has a load-time OOM.
 
 ## Patches
 
@@ -705,13 +721,16 @@ The image is built from a clean copy of the `strata/` tree. A new file goes in `
 existing one in `patches/*.patch`, and `apply-source-patches.sh` puts both in place before CMake. Nothing in `strata/`
 is edited: to move to a newer release, check the submodule out at the new tag and refresh the patches (README.md,
 "What is in this folder"; patches/README.md, "When upstream moves again", which also lists the version strings a bump
-updates). Each patch says at the top which backend it belongs to (`# backend: both | ds41 | qwen`), and its file name
-repeats it:
+updates). Each patch says at the top which backend it belongs to (`# backend: both | ds41 | qwen | inkling | nemochonk`), and its
+file name repeats it. The complete current table is in [patches/README.md](patches/README.md); the v0.2.44 additions
+include the q4_lite gate guard (`0012`) and native NemoChonk GGUF tokenizer support (`0013`):
 
 | Patch | Backend | What it does |
 | --- | --- | --- |
 | `0001-both-gfx906-compat-missing-mappings.patch` | both | 15 `cuda*`→HIP mappings the compat layer lacks. **Required**: without it `ninja strata` stops on `src/core/dflash2.cpp`, and so does `strata-dsv41` (it links the same kernels). |
 | `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on. |
+| `0012-both-gfx906-q4-opt-gate-guard.patch` | both | excludes the CUDA-only Q4 QSA gate quantization from gfx906 q4_lite links. |
+| `0013-nemochonk-gguf-tokenizer.patch` | nemochonk | accepts the exact `tekken-num3` GGUF pre-tokenizer name and extracts the Tekken v15 serve tokenizer. |
 | `0010-both-gfx906-mi50-perf-graft.patch` | both | the MI50 performance graft (rpcribari/Strata platinum-r101, Niko1221/Strata PR #5361), extended with the Q8_0 experts on the repacked GEMM: the image builds `-DSTRATA_MMQ=ON`, compiling llama.cpp's MMQ prompt kernels from the tree's re-vendored ggml-cuda subset plus the rp repacked GEMM (`added-source-files/engine/src/prefill/rp*`) beside them; the prompt path's defaults (`STRATA_PF_RP`, `STRATA_DENSE_MMQ`, `STRATA_MMQ_KQ`, `STRATA_DENSE_RP`, `STRATA_HIP_PROMPT_F16`, each `=0` turns that part off) are set by the engine on a gfx906 build. Measured on 4x MI50, Qwen3.8-Flash-Next Q8_0, against plain v0.2.34: 968.6 → 1184.7 tok/s prefill-8K (+22.3%; bitwise-identical output via `STRATA_PF_RP_CHECK`, 2000 products, 0 differ), decode unchanged — `bench-results/2026-12-21-gfx906-q8rp-0234/`. |
 
 The DeepSeek engine's own gfx906 changes are no longer patches: upstream removed the engine in v0.2.14, the sources are
@@ -741,7 +760,7 @@ way `hip_extra.h` already is on the wave32 backend.
 | `the model pack … is not there` / `is not a Strata pack (no index.txt)` | `docker compose … run --rm strata pack` |
 | `is not a Strata DeepSeek pack (no ds4.txt)` | the pack folder holds something else; empty it and pack again |
 | `no *.gguf under /models` | the host mount: `STRATA_MODEL_DIR`, or set `MODEL_GGUF` to a file inside the container |
-| the server starts the wrong engine | `FAMILY=auto` reads the GGUF's `general.architecture`; a model converted by an unusual tool may not carry it — set `FAMILY=qwen` or `FAMILY=ds41` |
+| the server starts the wrong engine | `FAMILY=auto` reads the GGUF's `general.architecture`; a model converted by an unusual tool may not carry it — set `FAMILY=qwen`, `ds41`, `inkling` or `nemochonk` |
 | the health check stays `starting` | the first start fills the expert cache (Qwen: minutes) or places the experts and fills the RAM store (DeepSeek: tens of minutes). `docker compose logs -f strata` and the log in `/data/logs` say where it is |
 | DeepSeek answers are fluent but wrong, or empty | the pack does not match the files (re-make it), or it was made from an EXL3 quant, which this image does not run |
 | `strata-device` prints no device, or the runtime aborts at start | the host's `amdgpu` driver (`rocminfo` on the host), and the container's group access to `/dev/kfd` |
@@ -758,4 +777,4 @@ way `hip_extra.h` already is on the wave32 backend.
 | the build stops with `The CMAKE_C_COMPILER is set to a C++ compiler` | `CMAKE_C_COMPILER` was pointed at `clang++`; it must be `clang` |
 | the build warns `no ROCm-capable device is detected (error code: 100)` | `GPU_TARGETS` is unset, so `hip-config` ran `amdgpu-arch` in a container with no card |
 | the build fails with a wall of warnings and no visible error | the compile goes to `/build/build.log` and a summary follows it; see "The compile step and its log" |
-| the build stops with `Killed` / `out of memory` | the compiler ran out of RAM (two engines are built here): `--build-arg STRATA_BUILD_JOBS=4` |
+| the build stops with `Killed` / `out of memory` | the compiler ran out of RAM (all engine targets are built here): `--build-arg STRATA_BUILD_JOBS=4` |

@@ -9,31 +9,53 @@
 # shape- and T-scoped; STRATA_WAVE_ROWS2=0 restores R=1 everywhere.  Bitwise identical to R=1: each
 # row's kbx order, lane mapping and butterfly reduction are unchanged; only block->row assignment moves.
 # Bench evidence: gfx906-patches/bench-results/2026-12-22-dense-mmvq-bench/README.md
+#
+# Refreshed for v0.2.40: upstream absorbed a generalized version of this (the S30 experiment, STRATA_MMVQ_WAVE_R,
+# R=1/2/4, default 1, coarse n_out gate). The merge keeps upstream's explicit env override and makes the fork's
+# shape-scoped gate the DEFAULT when STRATA_MMVQ_WAVE_R is unset (the +7.3% production measurement above was with
+# the gate on); STRATA_WAVE_ROWS2=0 still forces R=1.
 diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
-index a072a4a75..63c124e72 100644
+index a03b78f22..ae9b73c6f 100644
 --- a/engine/src/kernels/cuda/native_mmvq.cu
 +++ b/engine/src/kernels/cuda/native_mmvq.cu
-@@ -3407,6 +3407,23 @@ template<typename F, int NCOLS>
- void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
-     const auto* w = static_cast<const typename F::Block*>(weights);
-     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-+    // gfx906 wave-kernel row blocking: 2 rows per wave shares the per-column x-block loads across rows (they CSE)
-+    // and halves the block count. Measured on qwen4's decode shapes (bench: gfx906-patches/bench-results/
+@@ -3721,19 +3721,35 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in,
+     // R rows a wavefront (S30 experiment, gfx906): the per-row arithmetic and its k order do not depend on R, so
+     // every row's sum is bitwise the R=1 output (mmvq_multi_parity).  R > 1 cuts the wave count and lets a wave
+     // keep several rows' weight loads in flight; the q8_1 activation words are then read once per row (L1 hits).
+-    // STRATA_MMVQ_WAVE_R=2 or 4 (default 1) applies where the row count pays (n_out >= 2560; the test
+-    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets mmvq_multi_parity exercise the wide shapes too).
++    // STRATA_MMVQ_WAVE_R=2 or 4 overrides the choice explicitly; with the variable unset, the gfx906 shape gate
++    // below picks the default (the fork's 0011 measurement: R=2 only where the shapes pay).  STRATA_WAVE_ROWS2=0
++    // forces the old R=1 mapping.  Applies where the row count pays (n_out >= STRATA_MMVQ_WAVE_R_MINOUT, default
++    // 2560; the test hook lets mmvq_multi_parity exercise the wide shapes too).
+     static const int g_wave_r = [] {
+         const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
+-        const int r = v != nullptr ? std::atoi(v) : 1;
+-        return (r == 2 || r == 4) ? r : 1;
++        const int r = v != nullptr ? std::atoi(v) : 0;
++        return (r == 2 || r == 4) ? r : (r == 1 ? 1 : 0);   // 0 = unset: the shape gate decides
+     }();
+     static const int g_wave_r_minout = [] {
+         const char* v = std::getenv("STRATA_MMVQ_WAVE_R_MINOUT");
+         const int n = v != nullptr ? std::atoi(v) : 2560;
+         return n > 0 ? n : 1;
+     }();
+-    const int rows = (g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1;
++    // gfx906 wave-kernel row blocking (0011): 2 rows per wave shares the per-column x-block loads across rows (they
++    // CSE) and halves the block count. Measured on qwen4's decode shapes (bench: gfx906-patches/bench-results/
 +    // 2026-12-22-dense-mmvq-bench): big wins where n_in is long (ssm_out/QSA-out 4096->2048: 25->46-64% of peak
 +    // at every T; qkv/QSA-q/gate/head at T>=3: +17-24 pts) and for the short shared-down at T<=3 (3->21-23%);
 +    // losses on small n_out (k/v, HC, router) and at T=2 for the 2048->8192/4096 family, so the gate is
-+    // shape- and T-scoped. STRATA_WAVE_ROWS2=0 forces the old R=1 mapping. Bitwise identical to R=1: each row's
-+    // kbx order, lane mapping and butterfly are unchanged; only the block->row assignment differs.
++    // shape- and T-scoped. Bitwise identical to R=1: each row's kbx order, lane mapping and butterfly are
++    // unchanged; only the block->row assignment differs.
 +    static const int g_r2 = [] { const char* v = std::getenv("STRATA_WAVE_ROWS2"); return !v || v[0] != '0'; }();
-+    const bool wave_r2 = g_r2 && NCOLS >= 2 &&
++    const bool wave_r2_shape = g_r2 && NCOLS >= 2 &&
 +        ((n_in >= 2048 && n_out >= 4096 && NCOLS >= 3)      // qkv / QSA q / gate / head at T>=3
 +         || (n_in >= 4096 && n_out >= 2048)                  // ssm_out / QSA out at every T
 +         || (n_in <= 512 && n_out >= 2048 && n_out <= 4096 && NCOLS <= 3));  // shared-down's 3% cliff at T=2-3
-+    if (wave_r2) {
-+        const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 2 - 1) / (4 * 2));
-+        native_mmvq_wave_kernel<F, NCOLS, 2><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
-+        return;
-+    }
-     constexpr int R = 1;
-     const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
-     native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    const int rows = (g_wave_r > 0)
++                   ? ((g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1)
++                   : ((wave_r2_shape && n_out >= g_wave_r_minout) ? 2 : 1);
+     if (rows == 4) {
+         const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 4 - 1) / (4 * 4));
+         native_mmvq_wave_kernel<F, NCOLS, 4><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);

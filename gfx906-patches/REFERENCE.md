@@ -723,7 +723,7 @@ is edited: to move to a newer release, check the submodule out at the new tag an
 "What is in this folder"; patches/README.md, "When upstream moves again", which also lists the version strings a bump
 updates). Each patch says at the top which backend it belongs to (`# backend: both | ds41 | qwen | inkling | nemochonk`), and its
 file name repeats it. The complete current table is in [patches/README.md](patches/README.md); the v0.2.44 additions
-include the q4_lite gate guard (`0012`) and native NemoChonk GGUF tokenizer support (`0013`):
+include the q4_lite gate guard (`0012`), native NemoChonk GGUF tokenizer support (`0013`), and the opt-in NemoChonk chunk prefill pipeline (`0014`):
 
 | Patch | Backend | What it does |
 | --- | --- | --- |
@@ -731,6 +731,7 @@ include the q4_lite gate guard (`0012`) and native NemoChonk GGUF tokenizer supp
 | `0002-ds41-vendored-engine-cmake.patch` | both | the build wiring for the vendored DeepSeek engine: `CMakeLists.txt` calls `cmake/strata_dsv41.cmake` once the gfx906 backend has set up `CUDA::cudart`, `CUDA::cublas` and `strata_prefill`; `cmake/strata_ggml.cmake` builds ggml-cpu with BMI2 OFF when `STRATA_BUILD_DSV41` is on. |
 | `0012-both-gfx906-q4-opt-gate-guard.patch` | both | excludes the CUDA-only Q4 QSA gate quantization from gfx906 q4_lite links. |
 | `0013-nemochonk-gguf-tokenizer.patch` | nemochonk | accepts the exact `tekken-num3` GGUF pre-tokenizer name and extracts the Tekken v15 serve tokenizer. |
+| `0014-nemochonk-prefill-pipeline.patch` | nemochonk | adds the restricted, opt-in two-GPU chunk prefill pipeline and native serve integration; ineligible requests retain serial behavior. |
 | `0010-both-gfx906-mi50-perf-graft.patch` | both | the MI50 performance graft (rpcribari/Strata platinum-r101, Niko1221/Strata PR #5361), extended with the Q8_0 experts on the repacked GEMM: the image builds `-DSTRATA_MMQ=ON`, compiling llama.cpp's MMQ prompt kernels from the tree's re-vendored ggml-cuda subset plus the rp repacked GEMM (`added-source-files/engine/src/prefill/rp*`) beside them; the prompt path's defaults (`STRATA_PF_RP`, `STRATA_DENSE_MMQ`, `STRATA_MMQ_KQ`, `STRATA_DENSE_RP`, `STRATA_HIP_PROMPT_F16`, each `=0` turns that part off) are set by the engine on a gfx906 build. Measured on 4x MI50, Qwen3.8-Flash-Next Q8_0, against plain v0.2.34: 968.6 → 1184.7 tok/s prefill-8K (+22.3%; bitwise-identical output via `STRATA_PF_RP_CHECK`, 2000 products, 0 differ), decode unchanged — `bench-results/2026-12-21-gfx906-q8rp-0234/`. |
 
 The DeepSeek engine's own gfx906 changes are no longer patches: upstream removed the engine in v0.2.14, the sources are

@@ -1,0 +1,590 @@
+# backend: nemochonk (native GGUF prefill pipeline on gfx906)
+# 0014 - opt-in two-stage chunk prefill pipeline and native serve integration.
+# The experimental GCN DP4A adapter is intentionally not included.
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -30,6 +30,7 @@
+     int split_block = -1;               // -1 = auto balanced split across gpu_ids
+     int max_ctx = 8192;                 // max KV context length
+     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
++    bool prefill_pipe = false;          // opt-in two-stage chunk pipeline (restricted two-GPU prefill mode)
+     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
+     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+     int cpu_threads = 0;                // 0 = auto
+@@ -373,6 +374,8 @@
+     int cur_pos() const { return cur_pos_; }
+     int max_ctx() const { return opts_.max_ctx; }
+     int max_chunk() const { return opts_.max_chunk; }
++    // True only when a full forward of T tokens can use the opt-in two-stage prefill pipeline.
++    bool prefill_pipe_applicable(int T) const;
+ 
+ private:
+     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -120,6 +120,7 @@
+         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+         "  --ctx N                Max KV context length (default: 8192)\n"
+         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
++        "  --prefill-pipe 0|1     Opt-in two-GPU chunk pipeline for restricted multi-chunk prefill\n"
+         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
+         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
+@@ -562,6 +563,8 @@
+                 }
+ 
+                 const int delta = (int)ids.size() - reused;
++                const bool pipe_request = eng.prefill_pipe_applicable(delta);
++                const int prefill_step_chunk = pipe_request ? std::max(1, opts.max_ctx) : step_chunk;
+                 const int split_pos = nc_prefix_split_pos(
+                     ids.data(), (int)ids.size(), reused,
+                     TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+@@ -574,8 +577,8 @@
+                         stopped_prefill = true;
+                         break;
+                     }
+-                    int chunk = std::min(delta - off, step_chunk);
+-                    if (split_pos > reused + off && reused + off + chunk > split_pos) {
++                    int chunk = std::min(delta - off, prefill_step_chunk);
++                    if (!pipe_request && split_pos > reused + off && reused + off + chunk > split_pos) {
+                         chunk = split_pos - (reused + off);
+                     }
+                     const bool is_last = (off + chunk == delta);
+@@ -589,7 +592,7 @@
+                         break;
+                     }
+                     off += chunk;
+-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
++                    if (!pipe_request && split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                         eng.save_prefix_checkpoint();
+                     }
+                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+@@ -796,6 +799,7 @@
+         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
++        else if (a == "--prefill-pipe") opts.prefill_pipe = (std::atoi(nx().c_str()) != 0);
+         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
+         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
+         else if (a == "--elastic") {
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -8,6 +8,7 @@
+ #include "strata/spec/suffix_drafter.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
+@@ -42,6 +43,17 @@
+             return false;                                                       \
+         }                                                                       \
+     } while (0)
++
++// A pipeline worker temporarily runs one GPU stage of one chunk on its own
++// thread.  These are thread-local so the serial engine and the other worker
++// never observe a shared stage position or stats pointer.
++static thread_local int t_nc_stage_gi = -1;
++static thread_local int t_nc_stage_pos = 0;
++static thread_local NcStats* t_nc_stage_stats = nullptr;
++using NcDispatchBucket = std::vector<std::pair<int, float>>;
++static thread_local std::vector<NcDispatchBucket> t_nc_gpu_buckets;
++static thread_local std::vector<NcDispatchBucket> t_nc_peer_buckets;
++static thread_local std::vector<NcDispatchBucket> t_nc_cpu_buckets;
+ 
+ static inline uint16_t host_f32_to_bf16(float x) {
+     uint32_t u = 0;
+@@ -996,12 +1008,9 @@
+         }
+     }
+ 
+-    // Reusable prefill expert buckets (zero per-layer heap allocs!)
++    // Reusable peer-expert context; prefill dispatch buckets are worker-thread-local.
+     PeerCtx peer;
+     bool peer_direct_signal = false;
+-    std::vector<std::vector<std::pair<int, float>>> gpu_buckets;
+-    std::vector<std::vector<std::pair<int, float>>> peer_buckets;
+-    std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
+ 
+     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
+ 
+@@ -2349,6 +2358,11 @@
+         const int L = cfg.expert_latent_dim;
+         const int E = cfg.num_experts;
+         const int K = cfg.num_experts_per_tok;
++        if (t_nc_gpu_buckets.size() != (size_t)E) {
++            t_nc_gpu_buckets.assign((size_t)E, {});
++            t_nc_peer_buckets.assign((size_t)E, {});
++            t_nc_cpu_buckets.assign((size_t)E, {});
++        }
+ 
+         cudaEventSynchronize(g.ev_router);
+ 
+@@ -2500,9 +2514,9 @@
+                 }
+             }
+             for (int e = 0; e < E; ++e) {
+-                gpu_buckets[(size_t)e].clear();
+-                if (peer.active()) peer_buckets[(size_t)e].clear();
+-                cpu_buckets[(size_t)e].clear();
++                t_nc_gpu_buckets[(size_t)e].clear();
++                if (peer.active()) t_nc_peer_buckets[(size_t)e].clear();
++                t_nc_cpu_buckets[(size_t)e].clear();
+             }
+             for (int t = 0; t < T; ++t) {
+                 for (int k = 0; k < K; ++k) {
+@@ -2517,13 +2531,13 @@
+                     if (slot >= 0) {
+                         stats.vram_expert_hits++;
+                         m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+-                        gpu_buckets[(size_t)e].push_back({t, wt});
++                        t_nc_gpu_buckets[(size_t)e].push_back({t, wt});
+                     } else if (pslot >= 0) {
+                         stats.peer_expert_hits++;
+-                        peer_buckets[(size_t)e].push_back({t, wt});
++                        t_nc_peer_buckets[(size_t)e].push_back({t, wt});
+                     } else {
+                         stats.cpu_expert_misses++;
+-                        cpu_buckets[(size_t)e].push_back({t, wt});
++                        t_nc_cpu_buckets[(size_t)e].push_back({t, wt});
+                         if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
+                             (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                             m.expert_hits[(size_t)e]++;
+@@ -2537,7 +2551,7 @@
+                 hot.reserve(32);
+                 const uint32_t min_h = (uint32_t)promote_thresh;
+                 for (int e = 0; e < E; ++e) {
+-                    if (!cpu_buckets[(size_t)e].empty() && m.expert_to_slot[(size_t)e] < 0 &&
++                    if (!t_nc_cpu_buckets[(size_t)e].empty() && m.expert_to_slot[(size_t)e] < 0 &&
+                         (m.peer_expert_to_slot.empty() || m.peer_expert_to_slot[(size_t)e] < 0) &&
+                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
+                         m.expert_hits[(size_t)e] >= min_h) {
+@@ -2590,7 +2604,7 @@
+                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
+                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+             for (int e = 0; e < E; ++e) {
+-                const auto& gb = gpu_buckets[(size_t)e];
++                const auto& gb = t_nc_gpu_buckets[(size_t)e];
+                 if (!gb.empty()) {
+                     int slot = m.expert_to_slot[(size_t)e];
+                     for (size_t i = 0; i < gb.size(); i += max_gpu_g) {
+@@ -2611,7 +2625,7 @@
+                     }
+                 }
+                 if (peer.active()) {
+-                    const auto& pb = peer_buckets[(size_t)e];
++                    const auto& pb = t_nc_peer_buckets[(size_t)e];
+                     if (!pb.empty()) {
+                         int pslot = m.peer_expert_to_slot[(size_t)e];
+                         for (size_t i = 0; i < pb.size(); i += max_peer_g) {
+@@ -2632,7 +2646,7 @@
+                         }
+                     }
+                 }
+-                auto& cb = cpu_buckets[(size_t)e];
++                auto& cb = t_nc_cpu_buckets[(size_t)e];
+                 if (!cb.empty()) {
+                     if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                         plan.cold_pcie.push_back({e, std::move(cb)});
+@@ -3277,9 +3291,6 @@
+     impl_->eb.raw_w1    = impl_->eb.w1_packed;
+     impl_->eb.raw_w2    = impl_->eb.w2_packed;
+     impl_->max_eb_total = impl_->eb.total();
+-    impl_->gpu_buckets.resize((size_t)cfg_.num_experts);
+-    impl_->peer_buckets.resize((size_t)cfg_.num_experts);
+-    impl_->cpu_buckets.resize((size_t)cfg_.num_experts);
+     if (opts.peer_direct_signal >= 0) {
+         impl_->peer_direct_signal = (opts.peer_direct_signal != 0);
+     } else {
+@@ -4515,6 +4526,24 @@
+     return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+ }
+ 
++bool NcEngine::prefill_pipe_applicable(int T) const {
++    if (!opts_.prefill_pipe || !impl_->is_gguf ||
++        impl_->gpus.size() != 2 || impl_->p2p_pair.size() != 2 || !impl_->p2p_pair[1] ||
++        opts_.max_chunk < 32 || T <= opts_.max_chunk || opts_.promote_thresh != 0 ||
++        opts_.load_mtp || opts_.lookup_min_match != 0 || opts_.elastic ||
++        opts_.peer_device >= 0 || impl_->peer.active() || !opts_.dump_taps_dir.empty() ||
++        opts_.expert_profile != "off" || opts_.shortcut_overlap ||
++        impl_->seg_graphs_on || impl_->record_gdp_hist) {
++        return false;
++    }
++    const char* pipe_gcn = std::getenv("STRATA_NC_GCN_MMQ");
++    if (pipe_gcn && std::atoi(pipe_gcn) != 0) return false;
++    for (const auto& bw : impl_->blocks) {
++        if (bw.spec.ffn == FfnKind::MOE && bw.moe.vram_slots < cfg_.num_experts) return false;
++    }
++    return true;
++}
++
+ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
+                                   bool need_full_logits,
+                                   std::vector<float>* out_last_logits,
+@@ -4531,20 +4560,286 @@
+         return false;
+     }
+ 
+-    const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
++    const bool stage_mode = t_nc_stage_gi >= 0;
++    const bool do_dump = !stage_mode && !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
++
++    // Two-stage prefill pipeline.  The coordinator owns all prefix/KV bookkeeping;
++    // each worker reuses forward_input_impl in thread-local single-stage mode.
++    auto run_prefill_pipeline = [&]() -> bool {
++        const int base_pos = cur_pos_;
++        const int max_chunk = opts_.max_chunk;
++        const int n_chunks = (T + max_chunk - 1) / max_chunk;
++        const int H = cfg_.dim;
++        const int R = cfg_.num_residuals;
++        std::vector<int> offsets((size_t)n_chunks), lengths((size_t)n_chunks), positions((size_t)n_chunks);
++        int off = 0;
++        for (int c = 0; c < n_chunks; ++c) {
++            offsets[(size_t)c] = off;
++            lengths[(size_t)c] = std::min(max_chunk, T - off);
++            positions[(size_t)c] = base_pos + off;
++            off += lengths[(size_t)c];
++        }
++
++        // KV mapping is host-side and is excluded from the pipeline when elastic is enabled.
++        // Token/KV tracker updates are deferred until all workers succeed, so a failed
++        // pipeline cannot claim tokens that were never physically written.
++        for (int c = 0; c < n_chunks; ++c) {
++            const int cidx = (size_t)c;
++            if (!impl_->ensure_kv_mapped(positions[(size_t)c] + lengths[cidx], cfg_, opts_, stats_, err)) return false;
++        }
++
++        auto& g0 = impl_->gpus[0];
++        auto& g1 = impl_->gpus[1];
++        std::vector<cudaEvent_t> first((size_t)n_chunks, nullptr), copied((size_t)n_chunks, nullptr);
++        for (int c = 0; c < n_chunks; ++c) {
++            NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&first[(size_t)c], cudaEventDisableTiming));
++            NC_CUDA_CHECK(cudaSetDevice(g1.dev_id));
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&copied[(size_t)c], cudaEventDisableTiming));
++        }
++
++        std::vector<std::atomic<int>> first_ready((size_t)n_chunks), copied_ready((size_t)n_chunks);
++        for (int c = 0; c < n_chunks; ++c) {
++            first_ready[(size_t)c].store(0, std::memory_order_relaxed);
++            copied_ready[(size_t)c].store(0, std::memory_order_relaxed);
++        }
++        auto wait_ready = [](const std::atomic<int>& flag) {
++            while (flag.load(std::memory_order_acquire) == 0) std::this_thread::yield();
++        };
++        std::atomic<bool> abort{false};
++        std::string worker_err[2];
++        NcStats worker_stats[2];
++        auto record_event = [](cudaEvent_t ev, cudaStream_t stream, int dev) {
++            (void)cudaSetDevice(dev);
++            (void)cudaEventRecord(ev, stream);
++        };
++        auto signal_first = [&](int c) {
++            record_event(first[(size_t)c], g0.stream, g0.dev_id);
++            first_ready[(size_t)c].store(1, std::memory_order_release);
++        };
++        auto signal_copied = [&](int c) {
++            record_event(copied[(size_t)c], g1.stream, g1.dev_id);
++            copied_ready[(size_t)c].store(1, std::memory_order_release);
++        };
++        auto wait_event = [&](cudaEvent_t ev, int dev, std::string& werr) -> bool {
++            std::string& err = werr;
++            NC_CUDA_CHECK(cudaSetDevice(dev));
++            NC_CUDA_CHECK(cudaEventSynchronize(ev));
++            return true;
++        };
++        auto run_stage = [&](int gi, int c, std::string& werr) -> bool {
++            const int old_gi = t_nc_stage_gi, old_pos = t_nc_stage_pos;
++            NcStats* old_stats = t_nc_stage_stats;
++            t_nc_stage_gi = gi;
++            t_nc_stage_pos = positions[(size_t)c];
++            t_nc_stage_stats = &worker_stats[(size_t)gi];
++            const int* ids = token_ids ? (token_ids + offsets[(size_t)c]) : nullptr;
++            const uint16_t* embs = emb_bf16 ? (emb_bf16 + (size_t)offsets[(size_t)c] * H) : nullptr;
++            const bool ok = forward_input_impl(ids, embs, lengths[(size_t)c], false, nullptr, nullptr, werr);
++            t_nc_stage_gi = old_gi;
++            t_nc_stage_pos = old_pos;
++            t_nc_stage_stats = old_stats;
++            return ok;
++        };
++        auto finish_first = [&](int c, std::string& werr) -> bool {
++            std::string& err = werr;
++            NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
++            NC_CUDA_CHECK(cudaStreamSynchronize(g0.stream));
++            NC_CUDA_CHECK(cudaEventRecord(first[(size_t)c], g0.stream));
++            first_ready[(size_t)c].store(1, std::memory_order_release);
++            return true;
++        };
++        auto copy_first = [&](int c, std::string& werr) -> bool {
++            std::string& err = werr;
++            const size_t sbytes = (size_t)lengths[(size_t)c] * R * H * sizeof(float);
++            NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
++            NC_CUDA_CHECK(cudaStreamSynchronize(g0.stream));
++            NC_CUDA_CHECK(cudaSetDevice(g1.dev_id));
++            NC_CUDA_CHECK(cudaMemcpyPeerAsync(g1.d_streams, g1.dev_id, g0.d_streams, g0.dev_id,
++                                              sbytes, g1.stream));
++            NC_CUDA_CHECK(cudaEventRecord(copied[(size_t)c], g1.stream));
++            NC_CUDA_CHECK(cudaStreamSynchronize(g1.stream));
++            copied_ready[(size_t)c].store(1, std::memory_order_release);
++            return true;
++        };
++        auto finish_second = [&](int c, std::string& werr) -> bool {
++            std::string& err = werr;
++            const int chunk = lengths[(size_t)c];
++            const bool is_last = (c == n_chunks - 1);
++            auto& gl = g1;
++            NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++            uint8_t* head_q8 = (chunk <= 6 && is_last && (!token_ids || !impl_->mtp.loaded) &&
++                                nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
++            nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit, gl.d_final_norm_w, gl.d_final_h,
++                                 chunk, H, R, cfg_.norm_eps, gl.stream, cfg_.is_gguf, head_q8);
++            const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
++            NC_CUDA_CHECK(cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2,
++                                          cudaMemcpyDeviceToDevice, gl.stream));
++            if (is_last) {
++                if (need_full_logits || out_greedy_id) {
++                    nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream,
++                                  (chunk == 1) ? head_q8 : nullptr, gl.d_act_q8, gl.fp8_deq_elems);
++                }
++                if (need_full_logits && out_last_logits) {
++                    out_last_logits->resize((size_t)cfg_.vocab_size);
++                    NC_CUDA_CHECK(cudaMemcpyAsync(out_last_logits->data(), gl.d_logits,
++                                                  (size_t)cfg_.vocab_size * sizeof(float),
++                                                  cudaMemcpyDeviceToHost, gl.stream));
++                    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++                    if (out_greedy_id) {
++                        int best = 0;
++                        float bv = (*out_last_logits)[0];
++                        for (int i = 1; i < cfg_.vocab_size; ++i) {
++                            if ((*out_last_logits)[(size_t)i] > bv) { bv = (*out_last_logits)[(size_t)i]; best = i; }
++                        }
++                        *out_greedy_id = best;
++                    }
++                } else if (out_greedy_id) {
++                    nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
++                    NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t),
++                                                  cudaMemcpyDeviceToHost, gl.stream));
++                    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++                } else if (!impl_->defer_final_sync) {
++                    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++                }
++            } else {
++                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++            }
++            return true;
++        };
++
++        auto worker0 = [&]() -> bool {
++            std::string& werr = worker_err[0];
++            for (int c = 0; c < n_chunks; ++c) {
++                if (abort.load(std::memory_order_acquire)) {
++                    signal_first(c);
++                    continue;
++                }
++                if (c > 0) {
++                    wait_ready(copied_ready[(size_t)(c - 1)]);
++                    if (!wait_event(copied[(size_t)(c - 1)], g1.dev_id, werr)) {
++                        abort.store(true, std::memory_order_release);
++                        signal_first(c);
++                        continue;
++                    }
++                }
++                if (abort.load(std::memory_order_acquire)) {
++                    signal_first(c);
++                    continue;
++                }
++                if (!run_stage(0, c, werr) || !finish_first(c, werr)) {
++                    abort.store(true, std::memory_order_release);
++                    signal_first(c);
++                }
++            }
++            return !abort.load(std::memory_order_acquire);
++        };
++        auto worker1 = [&]() -> bool {
++            std::string& werr = worker_err[1];
++            for (int c = 0; c < n_chunks; ++c) {
++                if (abort.load(std::memory_order_acquire)) {
++                    signal_copied(c);
++                    continue;
++                }
++                wait_ready(first_ready[(size_t)c]);
++                if (!wait_event(first[(size_t)c], g0.dev_id, werr)) {
++                    abort.store(true, std::memory_order_release);
++                    signal_copied(c);
++                    continue;
++                }
++                if (abort.load(std::memory_order_acquire)) {
++                    signal_copied(c);
++                    continue;
++                }
++                if (!copy_first(c, werr) || !run_stage(1, c, werr) || !finish_second(c, werr)) {
++                    abort.store(true, std::memory_order_release);
++                    signal_copied(c);
++                }
++            }
++            return !abort.load(std::memory_order_acquire);
++        };
++
++        std::thread t0(worker0), t1(worker1);
++        t0.join();
++        t1.join();
++        for (int c = 0; c < n_chunks; ++c) {
++            (void)cudaSetDevice(g0.dev_id);
++            (void)cudaEventDestroy(first[(size_t)c]);
++            (void)cudaSetDevice(g1.dev_id);
++            (void)cudaEventDestroy(copied[(size_t)c]);
++        }
++
++        bool failed = abort.load(std::memory_order_acquire);
++        std::string why;
++        for (const auto& e : worker_err) {
++            if (!e.empty()) { failed = true; why = e; break; }
++        }
++        if (failed) {
++            (void)cudaSetDevice(g0.dev_id);
++            (void)cudaStreamSynchronize(g0.stream);
++            (void)cudaSetDevice(g1.dev_id);
++            (void)cudaStreamSynchronize(g1.stream);
++            reset_state();
++            err = why.empty() ? "prefill pipeline worker aborted" : why;
++            return false;
++        }
++
++        auto add_stats = [&](const NcStats& s) {
++            stats_.total_expert_lookups += s.total_expert_lookups;
++            stats_.vram_expert_hits += s.vram_expert_hits;
++            stats_.peer_expert_hits += s.peer_expert_hits;
++            stats_.cpu_expert_misses += s.cpu_expert_misses;
++            stats_.lru_promotions += s.lru_promotions;
++            stats_.mtp_drafted += s.mtp_drafted;
++            stats_.mtp_accepted += s.mtp_accepted;
++            stats_.mtp_steps += s.mtp_steps;
++            stats_.lookup_drafted += s.lookup_drafted;
++            stats_.lookup_accepted += s.lookup_accepted;
++            stats_.lookup_steps += s.lookup_steps;
++            stats_.elastic_borrows += s.elastic_borrows;
++            stats_.elastic_returns += s.elastic_returns;
++        };
++        add_stats(worker_stats[0]);
++        add_stats(worker_stats[1]);
++
++        // Match serial's host-side chunk order after a successful pipeline.
++        for (int c = 0; c < n_chunks; ++c) {
++            const int cidx = (size_t)c;
++            impl_->prefix_kv.on_trunk_write(positions[cidx],
++                token_ids ? (token_ids + offsets[cidx]) : nullptr, lengths[cidx], impl_->checkpoints);
++            for (int i = 0; i < lengths[cidx]; ++i) {
++                active_tokens_.push_back(token_ids ? token_ids[offsets[cidx] + i] : -1);
++            }
++        }
++        cur_pos_ = base_pos + T;
++        return true;
++    };
++
++    const bool pipe_ok = !stage_mode && prefill_pipe_applicable(T);
++    if (pipe_ok) {
++        std::fprintf(stderr, "[nc] prefill pipeline enabled\n");
++        return run_prefill_pipeline();
++    }
++    if (opts_.prefill_pipe && !stage_mode && opts_.max_chunk >= 32 && T > opts_.max_chunk) {
++        std::fprintf(stderr, "[nc] prefill pipe unavailable for this configuration; using serial prefill\n");
++    }
++
+     int done = 0;
+     while (done < T) {
+         int chunk = std::min(T - done, opts_.max_chunk);
+-        if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
++        if (!stage_mode && !impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
+         bool is_last_chunk = (done + chunk == T);
+         const int H = cfg_.dim;
+         const int R = cfg_.num_residuals;
+         const int n_gpus = (int)impl_->gpus.size();
+ 
+         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
+-        impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
+-                                        chunk, impl_->checkpoints);
+-
++        if (!stage_mode) {
++            impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
++                                            chunk, impl_->checkpoints);
++        }
++
++        if (!stage_mode || t_nc_stage_gi == 0) {
+         if (token_ids) {
+             impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
+         } else {
+@@ -4579,12 +4874,15 @@
+             std::filesystem::create_directories(opts_.dump_taps_dir);
+             impl_->dump_bf16_as_f32_device(0, g0.d_emb_in, (size_t)chunk * H, opts_.dump_taps_dir + "/embed.bin");
+         }
+-
+-        for (int gi = 0; gi < n_gpus; ++gi) {
++        }
++
++        const int gi_begin = stage_mode ? t_nc_stage_gi : 0;
++        const int gi_end = stage_mode ? gi_begin + 1 : n_gpus;
++        for (int gi = gi_begin; gi < gi_end; ++gi) {
+             auto& g = impl_->gpus[(size_t)gi];
+             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+ 
+-            if (gi > 0) {
++            if (gi > 0 && !stage_mode) {
+                 auto& gprev = impl_->gpus[(size_t)(gi - 1)];
+                 size_t sbytes = (size_t)chunk * R * H * sizeof(float);
+                 if (impl_->p2p_pair[(size_t)gi]) {
+@@ -4601,6 +4899,7 @@
+                 }
+             }
+ 
++            NcStats& block_stats = stage_mode ? *t_nc_stage_stats : stats_;
+             const int b0 = placement_.block_start[(size_t)gi];
+             const int b1 = placement_.block_end[(size_t)gi];
+             for (int b = b0; b < b1; ++b) {
+@@ -4630,7 +4929,8 @@
+                                              cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8);
+                     } else {
+                         impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
+-                                             cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8);
++                                             cfg_, g.d_normed, g.d_mixer_out,
++                                             stage_mode ? t_nc_stage_pos : cur_pos_, chunk, attn_q8);
+                     }
+ 
+                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
+@@ -4671,8 +4971,8 @@
+                 if (spec.ffn == FfnKind::MOE) {
+                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
+                                                  opts_.shortcut_overlap, opts_.promote_thresh,
+-                                                 stats_, moe_plan);
+-                    impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
++                                                 block_stats, moe_plan);
++                    impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, block_stats, moe_plan);
+                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
+                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+@@ -4684,6 +4984,10 @@
+                     impl_->dump_f32_device(gi, g.d_streams, (size_t)chunk * R * H, fn);
+                 }
+             }
++        }
++        if (stage_mode) {
++            done += chunk;
++            continue;
+         }
+ 
+         const bool had_prev = (cur_pos_ > 0);
+--- a/docs/NEMOCHONK.md
++++ b/docs/NEMOCHONK.md
+@@ -94,6 +94,12 @@
+   --chat "Write a Python LRU cache." --gen 512
+ ```
+ 
++### Opt-in chunk prefill pipeline
++
++`--prefill-pipe 1` enables an experimental two-stage, chunk-overlapped prefill path for a **full `forward_tokens` call**. It is off by default and is restricted to native GGUF models with exactly two P2P GPUs, a prompt larger than `--chunk` (minimum chunk 32), full VRAM residency for every MoE expert, `--promote 0`, `--expert-profile off`, and `--overlap 0`. MTP, suffix lookup, elastic VMM, peer experts, tap dumping, CUDA graphs, and the experimental GCN MMQ path use the serial fallback. Ineligible multi-chunk requests print a warning and retain serial behavior.
++
++The native `--serve` text path uses the same eligibility predicate and can pass an eligible full delta to the engine; image requests and callers that chunk before `forward_tokens` remain serial. This is prefill pipelining, not the speculative-decode `--pipeline-windows` option.
++
+ ### 2. Built-In OpenAI HTTP+SSE Server & Strata Web UI
+ 
+ `strata-nemochonk --port` serves `/v1/chat/completions` (streaming SSE with `[THINK]...[/THINK]` -> `reasoning_content`, OpenAI `tools`/`tool_calls`, `data:image/` multimodal input with `--mmproj`, multi-turn Prefix Cache, UTF-8 boundary buffering, `usage`, and `timings`), `/v1/models`, `/props`, and `/health` with zero third-party dependencies:
